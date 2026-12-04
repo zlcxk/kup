@@ -1,0 +1,471 @@
+package cluster
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"log/slog"
+	"strconv"
+	"strings"
+	"time"
+
+	"k8s-upgrade/internal/executor"
+)
+
+// Kubectl implements Client using the local kubectl binary.
+type Kubectl struct {
+	exec       executor.Executor
+	kubeconfig string
+	kubeCtx    string
+	log        *slog.Logger
+}
+
+func NewKubectl(ex executor.Executor, kubeconfig, kubeContext string, log *slog.Logger) *Kubectl {
+	if log == nil {
+		log = slog.Default()
+	}
+	return &Kubectl{exec: ex, kubeconfig: kubeconfig, kubeCtx: kubeContext, log: log}
+}
+
+// KubeContext returns the configured context name (may be empty).
+func (k *Kubectl) KubeContext() string { return k.kubeCtx }
+
+func (k *Kubectl) baseArgs(requestTimeout time.Duration) []string {
+	args := make([]string, 0, 6)
+	args = append(args, "--kubeconfig", k.kubeconfig)
+	if k.kubeCtx != "" {
+		args = append(args, "--context", k.kubeCtx)
+	}
+	if requestTimeout > 0 {
+		args = append(args, "--request-timeout", strconv.Itoa(int(requestTimeout/time.Second))+"s")
+	}
+	return args
+}
+
+func (k *Kubectl) run(ctx context.Context, timeout, requestTimeout time.Duration, op executor.Op, args ...string) (*executor.Result, error) {
+	full := append(k.baseArgs(requestTimeout), args...)
+	cmd := executor.Command{
+		Op:      op,
+		Path:    "kubectl",
+		Args:    full,
+		Timeout: timeout,
+		Desc:    "kubectl " + strings.Join(args, " "),
+	}
+	res, err := k.exec.Run(ctx, cmd)
+	if res != nil {
+		k.log.Debug("kubectl",
+			"command", res.Display,
+			"exit", res.ExitCode,
+			"duration", res.Duration.Round(time.Millisecond).String(),
+			"stderr", firstLines(res.Stderr, 3),
+		)
+	}
+	if err != nil {
+		return res, fmt.Errorf("run kubectl: %w", err)
+	}
+	if !res.OK() {
+		return res, fmt.Errorf("kubectl %s failed (exit %d): %s", strings.Join(args, " "), res.ExitCode, firstLines(res.Stderr, 5))
+	}
+	return res, nil
+}
+
+func firstLines(s string, n int) string {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return "(no stderr)"
+	}
+	lines := strings.Split(s, "\n")
+	if len(lines) > n {
+		lines = lines[:n]
+	}
+	return strings.Join(lines, " | ")
+}
+
+func (k *Kubectl) ServerVersion(ctx context.Context) (string, error) {
+	res, err := k.run(ctx, 30*time.Second, 20*time.Second, executor.OpKubectl, "get", "--raw", "/version")
+	if err != nil {
+		return "", err
+	}
+	var v struct {
+		GitVersion string `json:"gitVersion"`
+	}
+	if err := json.Unmarshal([]byte(res.Stdout), &v); err != nil {
+		return "", fmt.Errorf("parse /version: %w", err)
+	}
+	return strings.TrimSpace(v.GitVersion), nil
+}
+
+func (k *Kubectl) LocalVersion(ctx context.Context) (string, error) {
+	res, err := k.run(ctx, 30*time.Second, 20*time.Second, executor.OpKubectl, "version", "--client", "-o", "json")
+	if err != nil {
+		return "", err
+	}
+	var v struct {
+		ClientVersion struct {
+			GitVersion string `json:"gitVersion"`
+		} `json:"clientVersion"`
+	}
+	if err := json.Unmarshal([]byte(res.Stdout), &v); err != nil {
+		return "", fmt.Errorf("parse kubectl version: %w", err)
+	}
+	return strings.TrimSpace(v.ClientVersion.GitVersion), nil
+}
+
+func (k *Kubectl) ServerEndpoint(ctx context.Context) (string, error) {
+	res, err := k.run(ctx, 30*time.Second, 20*time.Second, executor.OpKubectl, "config", "view", "--minify", "-o", "json")
+	if err != nil {
+		return "", err
+	}
+	var v struct {
+		Clusters []struct {
+			Cluster struct {
+				Server string `json:"server"`
+			} `json:"cluster"`
+		} `json:"clusters"`
+	}
+	if err := json.Unmarshal([]byte(res.Stdout), &v); err != nil {
+		return "", fmt.Errorf("parse kubeconfig: %w", err)
+	}
+	if len(v.Clusters) == 0 {
+		return "", fmt.Errorf("kubeconfig has no cluster entry")
+	}
+	return v.Clusters[0].Cluster.Server, nil
+}
+
+func (k *Kubectl) Nodes(ctx context.Context) ([]Node, error) {
+	res, err := k.run(ctx, 60*time.Second, 30*time.Second, executor.OpKubectl, "get", "nodes", "-o", "json")
+	if err != nil {
+		return nil, err
+	}
+	return parseNodes([]byte(res.Stdout))
+}
+
+func (k *Kubectl) Node(ctx context.Context, name string) (*Node, error) {
+	res, err := k.run(ctx, 30*time.Second, 20*time.Second, executor.OpKubectl, "get", "node", name, "-o", "json")
+	if err != nil {
+		return nil, err
+	}
+	nodes, err := parseNodes([]byte(res.Stdout))
+	if err != nil {
+		return nil, err
+	}
+	if len(nodes) != 1 {
+		return nil, fmt.Errorf("expected one node, got %d", len(nodes))
+	}
+	return &nodes[0], nil
+}
+
+func (k *Kubectl) ReadyZ(ctx context.Context) ([]ReadyCheck, error) {
+	res, err := k.run(ctx, 30*time.Second, 20*time.Second, executor.OpKubectl, "get", "--raw", "/readyz?verbose")
+	if err != nil {
+		return nil, err
+	}
+	var checks []ReadyCheck
+	for _, line := range strings.Split(res.Stdout, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		switch {
+		case strings.HasPrefix(line, "[+]"):
+			fields := strings.Fields(line[3:])
+			if len(fields) > 0 {
+				checks = append(checks, ReadyCheck{Name: fields[0], OK: true})
+			}
+		case strings.HasPrefix(line, "[-]"):
+			rest := strings.TrimSpace(line[3:])
+			parts := strings.SplitN(rest, " ", 2)
+			detail := ""
+			if len(parts) > 1 {
+				detail = parts[1]
+			}
+			checks = append(checks, ReadyCheck{Name: parts[0], OK: false, Detail: detail})
+		}
+	}
+	if len(checks) == 0 {
+		checks = append(checks, ReadyCheck{Name: "readyz", OK: true})
+	}
+	return checks, nil
+}
+
+func (k *Kubectl) Pods(ctx context.Context, namespace string) ([]Pod, error) {
+	res, err := k.run(ctx, 60*time.Second, 30*time.Second, executor.OpKubectl, "get", "pods", "-n", namespace, "-o", "json")
+	if err != nil {
+		return nil, err
+	}
+	pods, err := parsePods([]byte(res.Stdout))
+	if err != nil {
+		return nil, err
+	}
+	for i := range pods {
+		pods[i].Namespace = namespace
+	}
+	return pods, nil
+}
+
+func (k *Kubectl) Pod(ctx context.Context, namespace, name string) (*Pod, error) {
+	res, err := k.run(ctx, 30*time.Second, 20*time.Second, executor.OpKubectl, "get", "pod", "-n", namespace, name, "-o", "json")
+	if err != nil {
+		return nil, err
+	}
+	pods, err := parsePods([]byte(res.Stdout))
+	if err != nil {
+		return nil, err
+	}
+	if len(pods) != 1 {
+		return nil, fmt.Errorf("expected one pod, got %d", len(pods))
+	}
+	pods[0].Namespace = namespace
+	return &pods[0], nil
+}
+
+func (k *Kubectl) PodImage(ctx context.Context, namespace, pod string) (string, error) {
+	res, err := k.run(ctx, 30*time.Second, 20*time.Second, executor.OpKubectl,
+		"get", "pod", "-n", namespace, pod, "-o", "jsonpath={.spec.containers[0].image}")
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(res.Stdout), nil
+}
+
+func (k *Kubectl) PodLogs(ctx context.Context, namespace, pod, container string) (string, error) {
+	args := []string{"logs", "-n", namespace, pod, "--tail=200"}
+	if container != "" {
+		args = append(args, "-c", container)
+	}
+	res, err := k.run(ctx, 60*time.Second, 0, executor.OpKubectl, args...)
+	if err != nil {
+		return "", err
+	}
+	return res.Stdout, nil
+}
+
+func (k *Kubectl) GetJSON(ctx context.Context, resource string, extra ...string) ([]byte, error) {
+	args := []string{"get", resource}
+	args = append(args, extra...)
+	args = append(args, "-o", "json")
+	res, err := k.run(ctx, 60*time.Second, 30*time.Second, executor.OpKubectl, args...)
+	if err != nil {
+		return nil, err
+	}
+	return []byte(res.Stdout), nil
+}
+
+func (k *Kubectl) Drain(ctx context.Context, node string, opts DrainOptions) error {
+	timeout := opts.Timeout
+	if timeout <= 0 {
+		timeout = 10 * time.Minute
+	}
+	args := []string{"drain", node, "--timeout=" + timeout.String()}
+	if opts.IgnoreDaemonSets {
+		args = append(args, "--ignore-daemonsets")
+	}
+	if opts.DeleteEmptyDirData {
+		args = append(args, "--delete-emptydir-data")
+	}
+	if opts.Force {
+		args = append(args, "--force")
+	}
+	_, err := k.run(ctx, timeout+2*time.Minute, 0, executor.OpKubectl, args...)
+	return err
+}
+
+func (k *Kubectl) Uncordon(ctx context.Context, node string) error {
+	_, err := k.run(ctx, 60*time.Second, 30*time.Second, executor.OpKubectl, "uncordon", node)
+	return err
+}
+
+func (k *Kubectl) Apply(ctx context.Context, manifest []byte) error {
+	full := append(k.baseArgs(0), "apply", "-f", "-")
+	cmd := executor.Command{
+		Op:      executor.OpKubectl,
+		Path:    "kubectl",
+		Args:    full,
+		Stdin:   manifest,
+		Timeout: 60 * time.Second,
+		Desc:    "kubectl apply -f -",
+	}
+	res, err := k.exec.Run(ctx, cmd)
+	if err != nil {
+		return err
+	}
+	if !res.OK() {
+		return fmt.Errorf("kubectl apply failed: %s", firstLines(res.Stderr, 5))
+	}
+	return nil
+}
+
+func (k *Kubectl) DeletePod(ctx context.Context, namespace, pod string) error {
+	_, err := k.run(ctx, 60*time.Second, 30*time.Second, executor.OpKubectl,
+		"delete", "pod", "-n", namespace, pod, "--ignore-not-found=true", "--wait=false")
+	return err
+}
+
+func (k *Kubectl) WaitPodPhase(ctx context.Context, namespace, pod, phase string, timeout time.Duration) error {
+	deadline := time.Now().Add(timeout)
+	for {
+		p, err := k.Pod(ctx, namespace, pod)
+		if err == nil {
+			switch {
+			case p.Phase == phase:
+				return nil
+			case p.Phase == "Failed":
+				return fmt.Errorf("pod %s/%s entered phase Failed", namespace, pod)
+			}
+		}
+		if time.Now().After(deadline) {
+			if err != nil {
+				return fmt.Errorf("wait for pod %s/%s to reach %s: %w", namespace, pod, phase, err)
+			}
+			return fmt.Errorf("timed out waiting for pod %s/%s to reach phase %s", namespace, pod, phase)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(3 * time.Second):
+		}
+	}
+}
+
+func (k *Kubectl) ExecInPod(ctx context.Context, namespace, pod string, argv []string) (*executor.Result, error) {
+	if len(argv) == 0 {
+		return nil, fmt.Errorf("exec: empty argv")
+	}
+	args := append([]string{"exec", "-n", namespace, pod, "--"}, argv...)
+	full := append(k.baseArgs(0), args...)
+	cmd := executor.Command{
+		Op:      executor.OpKubectl,
+		Path:    "kubectl",
+		Args:    full,
+		Timeout: 5 * time.Minute,
+		Desc:    "kubectl exec " + namespace + "/" + pod,
+	}
+	res, err := k.exec.Run(ctx, cmd)
+	if err != nil {
+		return res, err
+	}
+	if !res.OK() {
+		return res, fmt.Errorf("kubectl exec %s/%s %s failed (exit %d): %s", namespace, pod, strings.Join(argv, " "), res.ExitCode, firstLines(res.Stderr, 3))
+	}
+	return res, nil
+}
+
+// --- JSON parsing -----------------------------------------------------------
+
+type nodeEntry struct {
+	Metadata struct {
+		Name   string            `json:"name"`
+		Labels map[string]string `json:"labels"`
+	} `json:"metadata"`
+	Spec struct {
+		Unschedulable bool `json:"unschedulable"`
+	} `json:"spec"`
+	Status struct {
+		Conditions []struct {
+			Type    string `json:"type"`
+			Status  string `json:"status"`
+			Reason  string `json:"reason"`
+			Message string `json:"message"`
+		} `json:"conditions"`
+		NodeInfo struct {
+			KubeletVersion          string `json:"kubeletVersion"`
+			OSImage                 string `json:"osImage"`
+			Architecture            string `json:"architecture"`
+			ContainerRuntimeVersion string `json:"containerRuntimeVersion"`
+		} `json:"nodeInfo"`
+		Addresses []struct {
+			Type    string `json:"type"`
+			Address string `json:"address"`
+		} `json:"addresses"`
+	} `json:"status"`
+}
+
+func parseNodes(data []byte) ([]Node, error) {
+	var list struct {
+		Items []nodeEntry `json:"items"`
+	}
+	if err := json.Unmarshal(data, &list); err != nil {
+		return nil, fmt.Errorf("parse nodes: %w", err)
+	}
+	out := make([]Node, 0, len(list.Items))
+	for _, e := range list.Items {
+		n := Node{
+			Name:           e.Metadata.Name,
+			Unschedulable:  e.Spec.Unschedulable,
+			KubeletVersion: strings.TrimSpace(e.Status.NodeInfo.KubeletVersion),
+			OSImage:        e.Status.NodeInfo.OSImage,
+			Architecture:   e.Status.NodeInfo.Architecture,
+			RuntimeVersion: e.Status.NodeInfo.ContainerRuntimeVersion,
+			Conditions:     map[string]NodeCondition{},
+		}
+		_, n.IsControlPlane = e.Metadata.Labels["node-role.kubernetes.io/control-plane"]
+		if !n.IsControlPlane {
+			_, n.IsControlPlane = e.Metadata.Labels["node-role.kubernetes.io/master"]
+		}
+		for _, c := range e.Status.Conditions {
+			n.Conditions[c.Type] = NodeCondition{Type: c.Type, Status: c.Status, Reason: c.Reason, Message: c.Message}
+		}
+		if c, ok := n.Conditions["Ready"]; ok {
+			n.Ready = strings.EqualFold(c.Status, "True")
+		}
+		for _, a := range e.Status.Addresses {
+			if a.Type == "InternalIP" {
+				n.InternalIP = a.Address
+				break
+			}
+		}
+		out = append(out, n)
+	}
+	return out, nil
+}
+
+type podEntry struct {
+	Metadata struct {
+		Name   string            `json:"name"`
+		Labels map[string]string `json:"labels"`
+	} `json:"metadata"`
+	Spec struct {
+		NodeName   string `json:"nodeName"`
+		Containers []struct {
+			Image string `json:"image"`
+		} `json:"containers"`
+	} `json:"spec"`
+	Status struct {
+		Phase             string `json:"phase"`
+		ContainerStatuses []struct {
+			Ready        bool `json:"ready"`
+			RestartCount int  `json:"restartCount"`
+		} `json:"containerStatuses"`
+	} `json:"status"`
+}
+
+func parsePods(data []byte) ([]Pod, error) {
+	var list struct {
+		Items []podEntry `json:"items"`
+	}
+	if err := json.Unmarshal(data, &list); err != nil {
+		return nil, fmt.Errorf("parse pods: %w", err)
+	}
+	out := make([]Pod, 0, len(list.Items))
+	for _, e := range list.Items {
+		p := Pod{
+			Name:      e.Metadata.Name,
+			Labels:    e.Metadata.Labels,
+			NodeName:  e.Spec.NodeName,
+			Phase:     e.Status.Phase,
+			Ready:     len(e.Status.ContainerStatuses) > 0,
+			Namespace: "",
+		}
+		for _, c := range e.Spec.Containers {
+			p.Images = append(p.Images, c.Image)
+		}
+		for _, cs := range e.Status.ContainerStatuses {
+			if !cs.Ready {
+				p.Ready = false
+			}
+			p.Restarts += cs.RestartCount
+		}
+		out = append(out, p)
+	}
+	return out, nil
+}

@@ -1,0 +1,35 @@
+cluster:
+  name: rtd-k8s
+
+  controlPlane:
+    # The first node performs `kubeadm upgrade apply`; the rest run
+    # `kubeadm upgrade node`. Names must match the Kubernetes Node objects.
+    - name: rtd-project-01
+      address: 10.10.111.214
+      role: first-control-plane
+      # Per-node SSH overrides (optional):
+      # ssh:
+      #   user: root
+      #   port: 22
+      #   privateKey: ~/.ssh/id_ed25519
+      #   knownHosts: ~/.ssh/known_hosts
+      # drain:
+      #   ignoreDaemonSets: true
+      #   deleteEmptyDirData: false
+      #   force: false
+      #   timeout: 10m
+
+    - name: rtd-project-02
+      address: 10.10.111.215
+      role: control-plane
+
+    - name: rtd-project-03
+      address: 10.10.111.216
+      role: control-plane
+
+  workers:
+    - name: rtd-project-04
+      address: 10.10.111.217
+
+    - name: rtd-project-05
+      address: 10.10.111.218

@@ -1,0 +1,15 @@
+.env
+state/
+logs/
+backups/
+bin/
+*.key
+*.crt
+*.pem
+
+# Generated demo artifacts (reports stay in the repository).
+examples/demo/*/state/
+examples/demo/*/logs/
+examples/demo/*/backups/
+examples/demo/*/id_ed25519
+examples/demo/*/known_hosts

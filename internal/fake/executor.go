@@ -1,0 +1,237 @@
+package fake
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+
+	"k8s-upgrade/internal/executor"
+)
+
+// Executor is a deterministic stand-in for an SSH executor bound to one Host.
+type Executor struct {
+	Host *Host
+}
+
+func (e *Executor) Describe() string { return "fake://" + e.Host.Name }
+
+func (e *Executor) Run(ctx context.Context, cmd executor.Command) (*executor.Result, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	e.Host.CallLog = append(e.Host.CallLog, cmd)
+	if msg, ok := e.Host.FailOps[cmd.Op]; ok {
+		return result(cmd, "", 1, msg), nil
+	}
+
+	switch cmd.Op {
+	case executor.OpProbe:
+		return result(cmd, e.Host.probeOutput(), 0, ""), nil
+
+	case executor.OpDpkgQuery:
+		pkg := cmd.Meta["package"]
+		if v, ok := e.Host.packageVersion(pkg); ok {
+			return result(cmd, v, 0, ""), nil
+		}
+		return result(cmd, "", 1, "dpkg-query: no packages found matching "+pkg), nil
+
+	case executor.OpKubeadmVersion:
+		if e.Host.KubeadmVersion == "" {
+			return result(cmd, "", 1, "kubeadm: command not found"), nil
+		}
+		return result(cmd, e.Host.KubeadmVersion, 0, ""), nil
+
+	case executor.OpKeyringCheck:
+		if !e.Host.KeyringOK {
+			return result(cmd, "", 1, "missing keyring"), nil
+		}
+		return result(cmd, sumFor([]byte("fake-keyring"))+"  "+cmd.Meta["path"], 0, ""), nil
+
+	case executor.OpReadFile:
+		path := cmd.Meta["path"]
+		if content, ok := e.Host.Files[path]; ok {
+			return result(cmd, content, 0, ""), nil
+		}
+		return result(cmd, "", 1, "No such file or directory"), nil
+
+	case executor.OpWriteFile:
+		path := cmd.Meta["path"]
+		e.Host.Files[path] = string(cmd.Stdin)
+		e.Host.RepoLine = strings.TrimSpace(string(cmd.Stdin))
+		return result(cmd, "", 0, ""), nil
+
+	case executor.OpAptUpdate:
+		if e.Host.RepoLine == "" {
+			return result(cmd, "", 1, "E: The list of sources could not be read."), nil
+		}
+		return result(cmd, "Reading package lists...", 0, ""), nil
+
+	case executor.OpAptResolve:
+		target := cmd.Meta["target"]
+		pkgs := strings.Split(cmd.Meta["packages"], ",")
+		return result(cmd, policyOutput(e.Host, target, pkgs), 0, ""), nil
+
+	case executor.OpAptSimulate:
+		return result(cmd, "Inst kubeadm [1.34.13-1.1] (Simulation)", 0, ""), nil
+
+	case executor.OpAptInstall:
+		specs := strings.Split(cmd.Meta["packages"], ",")
+		for _, spec := range specs {
+			name, ver, ok := strings.Cut(spec, "=")
+			if !ok {
+				continue
+			}
+			e.Host.Installed[name] = ver
+		}
+		for _, spec := range specs {
+			name, _, _ := strings.Cut(spec, "=")
+			e.Host.setUpstreamVersion(name)
+		}
+		return result(cmd, "Setting up packages...", 0, ""), nil
+
+	case executor.OpAptMark:
+		hold := cmd.Meta["hold"] == "true"
+		for _, p := range strings.Split(cmd.Meta["packages"], ",") {
+			if p != "" {
+				e.Host.Holds[p] = hold
+			}
+		}
+		return result(cmd, "", 0, ""), nil
+
+	case executor.OpAptShowHold:
+		return result(cmd, e.Host.holds(), 0, ""), nil
+
+	case executor.OpSystemctl:
+		action := cmd.Meta["action"]
+		if action == "" && len(cmd.Args) > 0 {
+			action = cmd.Args[0]
+		}
+		switch action {
+		case "is-active":
+			if e.Host.ServiceActive {
+				return result(cmd, "active", 0, ""), nil
+			}
+			return result(cmd, "inactive", 3, ""), nil
+		case "daemon-reload":
+			return result(cmd, "", 0, ""), nil
+		case "restart":
+			if _, ok := e.Host.Installed["kubelet"]; !ok {
+				return result(cmd, "", 1, "Unit kubelet.service not found"), nil
+			}
+			e.Host.ServiceActive = true
+			e.Host.setUpstreamVersion("kubelet")
+			return result(cmd, "", 0, ""), nil
+		default:
+			return result(cmd, "", 0, ""), nil
+		}
+
+	case executor.OpKubeadmPlan:
+		return result(cmd, "Components that must be upgraded:\n  kubeadm\n  kubelet\n  kubectl", 0, ""), nil
+
+	case executor.OpKubeadmApply:
+		if _, ok := e.Host.Installed["kubeadm"]; !ok {
+			return result(cmd, "", 1, "kubeadm is not installed"), nil
+		}
+		e.Host.APIServerVersion = upstreamOf(e.Host.Installed["kubeadm"])
+		return result(cmd, "[upgrade/apply] SUCCESS!", 0, ""), nil
+
+	case executor.OpKubeadmNode:
+		if _, ok := e.Host.Installed["kubeadm"]; !ok {
+			return result(cmd, "", 1, "kubeadm is not installed"), nil
+		}
+		if e.Host.IsControlPlane() {
+			e.Host.APIServerVersion = upstreamOf(e.Host.Installed["kubeadm"])
+		} else {
+			e.Host.KubeletNodeUpgraded = true
+		}
+		return result(cmd, "[upgrade/node] SUCCESS!", 0, ""), nil
+
+	case executor.OpSha256:
+		path := cmd.Meta["path"]
+		content := []byte(e.Host.Files[path])
+		if content == nil || len(content) == 0 {
+			content = e.Host.snapshotBytes()
+			e.Host.Files[path] = string(content)
+		}
+		return result(cmd, fmt.Sprintf("%s  %s\n%d\n", sumFor(content), path, len(content)), 0, ""), nil
+
+	default:
+		return result(cmd, "", 0, ""), nil
+	}
+}
+
+func (e *Executor) FetchFile(ctx context.Context, remotePath, localPath string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	content, ok := e.Host.Files[remotePath]
+	if !ok {
+		content = string(e.Host.snapshotBytes())
+	}
+	if err := os.MkdirAll(filepath.Dir(localPath), 0o750); err != nil {
+		return err
+	}
+	return os.WriteFile(localPath, []byte(content), 0o600)
+}
+
+func result(cmd executor.Command, stdout string, code int, stderr string) *executor.Result {
+	return &executor.Result{
+		Op:       cmd.Op,
+		Display:  cmd.Path + " " + strings.Join(cmd.Args, " "),
+		Stdout:   stdout,
+		Stderr:   stderr,
+		ExitCode: code,
+	}
+}
+
+func policyOutput(h *Host, target string, pkgs []string) string {
+	available := h.RepoVersions[target]
+	var b strings.Builder
+	for _, pkg := range pkgs {
+		fmt.Fprintf(&b, "%s:\n", pkg)
+		installed := h.Installed[pkg]
+		if installed == "" {
+			installed = "(none)"
+		}
+		fmt.Fprintf(&b, "  Installed: %s\n", installed)
+		if available {
+			candidate := target + "-1.1"
+			fmt.Fprintf(&b, "  Candidate: %s\n", candidate)
+			fmt.Fprintf(&b, "  Version table:\n")
+			fmt.Fprintf(&b, "     %s 500\n", candidate)
+			fmt.Fprintf(&b, "        500 https://mirror.example/kubernetes/v%s/deb  Packages\n", minorOf(target))
+		} else {
+			fmt.Fprintf(&b, "  Candidate: (none)\n")
+			fmt.Fprintf(&b, "  Version table:\n")
+		}
+	}
+	return b.String()
+}
+
+func minorOf(v string) string {
+	parts := strings.Split(v, ".")
+	if len(parts) < 2 {
+		return v
+	}
+	return parts[0] + "." + parts[1]
+}
+
+// AvailableTargets sets which upstream versions the mirror provides.
+func AvailableTargets(h *Host, versions ...string) {
+	for _, v := range versions {
+		h.RepoVersions[v] = true
+	}
+}
+
+// SortedCalls returns the node's command log as human-readable lines.
+func SortedCalls(h *Host) []string {
+	out := make([]string, 0, len(h.CallLog))
+	for _, c := range h.CallLog {
+		out = append(out, string(c.Op))
+	}
+	sort.Strings(out)
+	return out
+}
