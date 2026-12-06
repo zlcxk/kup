@@ -147,6 +147,11 @@ func (s *SSH) Run(ctx context.Context, cmd Command) (*Result, error) {
 		switch {
 		case errors.As(err, &exitErr):
 			res.ExitCode = exitErr.ExitCode()
+			if res.ExitCode == 255 {
+				return res, &RemoteExecutionUncertainError{
+					Cause: fmt.Errorf("ssh transport exited with status 255: %s", strings.TrimSpace(res.Stderr)),
+				}
+			}
 			return res, nil
 		default:
 			res.ExitCode = -1
