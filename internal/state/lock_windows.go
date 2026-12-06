@@ -5,6 +5,7 @@ package state
 import (
 	"fmt"
 	"os"
+	"path/filepath"
 )
 
 var ErrLocked = fmt.Errorf("upgrade state is locked by another process")
@@ -12,7 +13,7 @@ var ErrLocked = fmt.Errorf("upgrade state is locked by another process")
 type Lock struct{ file *os.File }
 
 func AcquireLock(path string) (*Lock, error) {
-	if err := os.MkdirAll(filepathDir(path), 0o700); err != nil { return nil, err }
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil { return nil, err }
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	if err != nil {
 		if os.IsExist(err) { return nil, ErrLocked }
