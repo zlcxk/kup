@@ -518,3 +518,24 @@ func TestResumeDoesNotReplayUncertainKubeadmApply(t *testing.T) {
 		t.Fatalf("uncertain apply should have executed exactly once (count=%d)", got)
 	}
 }
+
+func TestNodeEtcdGateBlocksUnhealthyTargetMemberWhenAllHealthyDisabled(t *testing.T) {
+	h := newHarness(t, func(env *fake.Env) {
+		env.Hosts["cp-2"].EtcdHealthy = false
+	})
+	cps := h.rt.ControlPlanes()
+	names := make([]string, len(cps))
+	for i, node := range cps {
+		names[i] = node.Name
+	}
+	checker := etcd.NewStacked(h.env.Cluster(), h.execs, names, false, "auto", 2*time.Minute, h.log)
+	orch := &upgrade.Orchestrator{RT: h.rt, Client: h.env.Cluster(), Etcd: checker}
+
+	err := orch.gateForNode(context.Background(), "cp-2")
+	if err == nil {
+		t.Fatal("unhealthy target etcd member must block even when ETCD_REQUIRE_ALL_HEALTHY=false")
+	}
+	if !strings.Contains(err.Error(), "cp-2") || !strings.Contains(strings.ToLower(err.Error()), "unhealthy") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+}
