@@ -70,7 +70,7 @@ func SelectExact(p Policy, target version.Version) (string, error) {
 	if p.Candidate == want {
 		return p.Candidate, nil
 	}
-	return "", fmt.Errorf("APT repository does not provide %s (candidate: %q)", want, p.Candidate)
+	return "", &VersionUnavailableError{Target: want, Candidate: p.Candidate}
 }
 
 func matchesTarget(candidate, want string) bool {
