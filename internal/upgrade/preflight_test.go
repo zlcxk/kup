@@ -66,3 +66,37 @@ func TestVersionChecksBlockPartialAPIServerObservation(t *testing.T) {
 	}
 	if !foundIncomplete { t.Fatalf("missing blocking HA observation result: %+v", blocking) }
 }
+
+func TestStrictVersionChecksKeepNodeKubeletStageGate(t *testing.T) {
+	cp1 := fake.NewHost("cp-1", "10.0.0.11", "first-control-plane", "1.33.13")
+	env := fake.NewEnv(cp1)
+	rt := &config.Runtime{
+		Nodes: []config.Node{
+			{Name: "cp-1", Address: "10.0.0.11", Role: config.RoleFirstControlPlane},
+		},
+	}
+	rt.Config = &config.Config{}
+	rt.Config.Cluster.ExpectedCurrent = version.MustParse("1.33.13")
+	obs := &Observation{
+		ExpectedStart: version.MustParse("1.33.13"),
+		ServerVersion: version.MustParse("1.33.13"),
+		LocalKubectl: version.MustParse("1.33.13"),
+		ClusterNodes: []cluster.Node{{
+			Name: "cp-1", InternalIP: "10.0.0.11", IsControlPlane: true,
+			KubeletVersion: "v1.32.9",
+		}},
+	}
+	results := versionChecks(context.Background(), env.Cluster(), rt, obs, true, version.MustParse("1.34.13"))
+	var found bool
+	for _, result := range results {
+		if result.ID == "version/start/cp-1" {
+			found = true
+			if !result.Blocking() {
+				t.Fatalf("stage-start mismatch must block: %+v", result)
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("strict version checks omitted the kubelet stage-start gate: %+v", results)
+	}
+}
