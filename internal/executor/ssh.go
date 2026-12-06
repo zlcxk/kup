@@ -138,10 +138,10 @@ func (s *SSH) Run(ctx context.Context, cmd Command) (*Result, error) {
 		case errors.Is(runCtx.Err(), context.DeadlineExceeded):
 			res.TimedOut = true
 			res.ExitCode = -1
-			return res, &TimeoutError{Result: res}
+			return res, &RemoteExecutionUncertainError{Cause: &TimeoutError{Result: res}}
 		case errors.Is(runCtx.Err(), context.Canceled):
 			res.ExitCode = -1
-			return res, runCtx.Err()
+			return res, &RemoteExecutionUncertainError{Cause: runCtx.Err()}
 		}
 		var exitErr *exec.ExitError
 		switch {
