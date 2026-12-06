@@ -176,7 +176,7 @@ func (e *Engine) ControlPlaneVersionChecks(ctx context.Context) []Result {
 		}
 	}
 	if len(out) == 0 {
-		out = append(out, Result{ID: "version/apiserver", Title: "API server versions", Status: NOT_CHECKED, Detail: "no control plane nodes found"})
+		out = append(out, Result{ID: "version/apiserver", Title: "API server versions", Status: NOT_CHECKED, Severity: SeverityBlocking, Detail: "no control plane nodes found"})
 	}
 	return out
 }
