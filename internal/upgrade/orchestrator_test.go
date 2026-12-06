@@ -473,7 +473,11 @@ func (e *uncertainOnceExecutor) Run(ctx context.Context, cmd executor.Command) (
 		e.attempts++
 		if !e.fired {
 			e.fired = true
-			return nil, &executor.RemoteExecutionUncertainError{Cause: errors.New("simulated SSH disconnect")}
+			// Simulate the remote command completing successfully while the
+			// SSH response is lost. The postcondition will now look satisfied.
+			res, err := e.Executor.Run(ctx, cmd)
+			if err != nil { return res, err }
+			return res, &executor.RemoteExecutionUncertainError{Cause: errors.New("simulated SSH disconnect")}
 		}
 	}
 	return e.Executor.Run(ctx, cmd)
@@ -510,7 +514,7 @@ func TestResumeDoesNotReplayUncertainKubeadmApply(t *testing.T) {
 	if wrapped.attempts != 1 {
 		t.Fatalf("resume replayed kubeadm apply; attempts=%d", wrapped.attempts)
 	}
-	if got := countOps(h.hosts["cp-1"], executor.OpKubeadmApply); got != 0 {
-		t.Fatalf("uncertain apply was executed again by fake host (count=%d)", got)
+	if got := countOps(h.hosts["cp-1"], executor.OpKubeadmApply); got != 1 {
+		t.Fatalf("uncertain apply should have executed exactly once (count=%d)", got)
 	}
 }
