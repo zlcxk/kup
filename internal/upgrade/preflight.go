@@ -462,6 +462,43 @@ func versionChecks(ctx context.Context, cl cluster.Client, rt *config.Runtime, o
 		out = append(out, health.Result{ID: "version/kubectl", Title: "Local kubectl skew", Status: health.PASS, Detail: obs.LocalKubectl.String()})
 	}
 
+	// Every node must be on the expected current stage before a new
+	// minor upgrade starts. During resume, mixed versions are expected and
+	// are reconciled by per-step verification instead.
+	if strict {
+		for _, n := range obs.ClusterNodes {
+			v, perr := version.Parse(n.KubeletVersion)
+			if perr != nil {
+				out = append(out, health.Result{
+					ID: "version/kubelet/" + n.Name, Title: "kubelet version (" + n.Name + ")",
+					Status: health.FAIL, Severity: health.SeverityBlocking,
+					Detail: "unparseable " + n.KubeletVersion,
+				})
+				continue
+			}
+			if err := version.CheckKubelet(obs.ServerVersion, v); err != nil {
+				out = append(out, health.Result{
+					ID: "version/kubelet/" + n.Name, Title: "kubelet version (" + n.Name + ")",
+					Status: health.FAIL, Severity: health.SeverityBlocking, Detail: err.Error(),
+				})
+			}
+			if v.Minor != expected.Minor {
+				out = append(out, health.Result{
+					ID: "version/start/" + n.Name, Title: "Stage start consistency (" + n.Name + ")",
+					Status: health.FAIL, Severity: health.SeverityBlocking,
+					Detail: fmt.Sprintf("kubelet is %s but the stage starts at %s; if a previous upgrade was interrupted, use `k8s-upgrade resume --version %s`", v, expected, target),
+				})
+			}
+			if v.Minor == expected.Minor && v.Patch != expected.Patch {
+				out = append(out, health.Result{
+					ID: "version/patch/" + n.Name, Title: "Patch drift (" + n.Name + ")",
+					Status: health.FAIL, Severity: health.SeverityWarning,
+					Detail: fmt.Sprintf("kubelet patch %s differs from expected current %s", v, expected),
+				})
+			}
+		}
+	}
+
 	var apiservers []version.Version
 	var controlPlanes []cluster.Node
 	for _, n := range obs.ClusterNodes {
