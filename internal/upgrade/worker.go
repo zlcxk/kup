@@ -17,7 +17,7 @@ func (o *Orchestrator) runWorkers(ctx context.Context) error {
 		if err := o.runNode(ctx, n, WorkerSteps()); err != nil {
 			return err
 		}
-		if err := o.verifyEtcdAndAPI(ctx, "after worker "+n.Name); err != nil {
+		if err := o.verifyEtcdAndAPI(ctx, n.Name, "after worker "+n.Name); err != nil {
 			return err
 		}
 	}
