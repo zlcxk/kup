@@ -12,10 +12,13 @@ import (
 )
 
 func TestEndpointChecksFailClosed(t *testing.T) {
-	rt := &config.Runtime{Nodes: []config.Node{
-		{Name: "cp-1", Address: "10.0.0.11", Role: config.RoleFirstControlPlane},
-		{Name: "cp-2", Address: "10.0.0.12", Role: config.RoleControlPlane},
-	}}
+	rt := &config.Runtime{
+		Config: &config.Config{},
+		Nodes: []config.Node{
+			{Name: "cp-1", Address: "10.0.0.11", Role: config.RoleFirstControlPlane},
+			{Name: "cp-2", Address: "10.0.0.12", Role: config.RoleControlPlane},
+		},
+	}
 	nodes := []cluster.Node{
 		{Name: "cp-1", InternalIP: "10.0.0.11", IsControlPlane: true},
 		{Name: "cp-2", InternalIP: "10.0.0.12", IsControlPlane: true},
