@@ -186,7 +186,7 @@ func parseReadyZ(output string) ([]ReadyCheck, error) {
 			checks = append(checks, ReadyCheck{Name: fields[0], OK: true})
 		case strings.HasPrefix(line, "[-]"):
 			fields := strings.Fields(strings.TrimSpace(line[3:]))
-			if len(fields) < 2 || fields[1] != "failed" {
+			if len(fields) < 2 || (fields[1] != "failed" && fields[1] != "failed:") {
 				return nil, fmt.Errorf("unrecognized readyz failure line %q", line)
 			}
 			detail := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(line[3:]), fields[0]+" failed"))
