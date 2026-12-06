@@ -200,12 +200,20 @@ func Observe(ctx context.Context, rt *config.Runtime, target version.Version,
 		return nil, err
 	}
 	obs.ServerVersion = sv
-	if lv, lerr := cl.LocalVersion(ctx); lerr == nil {
-		if parsed, perr := version.Parse(lv); perr == nil {
-			obs.LocalKubectl = parsed
-		}
+	lv, lerr := cl.LocalVersion(ctx)
+	if lerr != nil {
+		obs.LocalKubectlError = lerr.Error()
+	} else if parsed, perr := version.Parse(lv); perr != nil {
+		obs.LocalKubectlError = fmt.Sprintf("parse local kubectl version %q: %v", lv, perr)
+	} else {
+		obs.LocalKubectl = parsed
 	}
-	obs.ServerEndpoint, _ = cl.ServerEndpoint(ctx)
+	endpoint, endpointErr := cl.ServerEndpoint(ctx)
+	if endpointErr != nil {
+		obs.ServerEndpointError = endpointErr.Error()
+	} else {
+		obs.ServerEndpoint = strings.TrimSpace(endpoint)
+	}
 	nodes, err := cl.Nodes(ctx)
 	if err != nil {
 		return nil, err
@@ -216,7 +224,7 @@ func Observe(ctx context.Context, rt *config.Runtime, target version.Version,
 	engine := health.New(cl, rt.Config, target, log)
 	checks = append(checks, engine.ClusterChecks(ctx)...)
 	checks = append(checks, versionChecks(ctx, cl, rt, obs, false, target)...)
-	checks = append(checks, endpointChecks(rt, obs.ServerEndpoint)...)
+	checks = append(checks, endpointChecks(ctx, rt, nodes, obs.ServerEndpoint, obs.ServerEndpointError)...)
 	if etcdChecker != nil && rt.Config.Etcd.HealthcheckRequired {
 		h, herr := etcdChecker.Health(ctx)
 		if herr != nil {
