@@ -335,7 +335,11 @@ func (o *Orchestrator) gateForNode(ctx context.Context, node string) error {
 			return err
 		}
 		if o.RT.Config.Etcd.Type == config.EtcdStacked && node != "" {
-			if n, ok := o.RT.NodeByName(node); ok && n.IsControlPlane() {
+			n, ok := o.RT.NodeByName(node)
+			if !ok {
+				return fmt.Errorf("node %s is not present in the upgrade inventory; cannot determine whether it has a stacked etcd member", node)
+			}
+			if n.IsControlPlane() {
 				m, found := h.MemberOnNode(node)
 				if !found {
 					return fmt.Errorf("etcd member for control-plane node %s was not found; refusing to continue", node)
