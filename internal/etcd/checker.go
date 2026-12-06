@@ -79,13 +79,24 @@ func (h *Health) MemberByEndpoint(endpoint string) (Member, bool) {
 	return Member{}, false
 }
 
-func (h *Health) HealthyOnNode(node string) (Member, bool) {
+// MemberOnNode reports whether the member mapping exists. The boolean is
+// deliberately independent from Member.Healthy so callers cannot confuse an
+// unhealthy member with a missing lookup result.
+func (h *Health) MemberOnNode(node string) (Member, bool) {
 	for _, m := range h.Members {
 		if m.Name == node {
-			return m, m.Healthy
+			return m, true
 		}
 	}
 	return Member{}, false
+}
+
+// HealthyOnNode is retained for callers that specifically need the historic
+// healthy-only result. Use MemberOnNode when absence must be distinguished
+// from an unhealthy member.
+func (h *Health) HealthyOnNode(node string) (Member, bool) {
+	m, found := h.MemberOnNode(node)
+	return m, found && m.Healthy
 }
 
 func NewHealth(members []Member, requireAll bool) *Health {
