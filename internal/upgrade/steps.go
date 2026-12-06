@@ -1,6 +1,7 @@
 package upgrade
 
 import (
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
@@ -57,6 +58,10 @@ func packagesVerifiedStep() Step {
 		Verify: func(c *NodeContext) (state.Verdict, string) {
 			resolved, err := c.resolvePackages()
 			if err != nil {
+				var unavailable *repository.VersionUnavailableError
+				if errors.As(err, &unavailable) {
+					return verifiable(state.NotSatisfied, "approved package version is no longer available: "+err.Error())
+				}
 				return verifiable(state.Unknown, "cannot verify approved package availability: "+err.Error())
 			}
 			if diff := comparePackages(resolved, c.Packages); diff != "" {
@@ -408,7 +413,7 @@ func (c *NodeContext) resolvePackages() (map[string]string, error) {
 		}
 		exact, err := repository.SelectExact(pol, c.Target)
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("package %s: %w", p, err)
 		}
 		out[p] = exact
 	}
