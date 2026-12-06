@@ -77,7 +77,7 @@ func TestLockExcludesConcurrentWriters(t *testing.T) {
 	if err != nil { t.Fatal(err) }
 	defer first.Release()
 
-	second, err := AcquireLock(path)
+	_, err = AcquireLock(path)
 	if !errors.Is(err, ErrLocked) {
 		t.Fatalf("second lock error=%v, want ErrLocked", err)
 	}
