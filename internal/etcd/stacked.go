@@ -87,9 +87,25 @@ func (s *Stacked) Health(ctx context.Context) (*Health, error) {
 	if err != nil {
 		return nil, fmt.Errorf("parse etcd endpoint status: %w", err)
 	}
-	// Names are useful in reports; failure is not fatal.
-	if listOut, lerr := s.etcdctl(ctx, pod, "member", "list", "-w", "json"); lerr == nil {
-		applyMemberNames(members, listOut)
+	// Member identity is a safety requirement: without a complete name map,
+	// the orchestrator cannot prove that the control-plane node being changed
+	// has a healthy local etcd member.
+	listOut, err := s.etcdctl(ctx, pod, "member", "list", "-w", "json")
+	if err != nil {
+		return nil, fmt.Errorf("read etcd member list: %w", err)
+	}
+	if err := applyMemberNames(members, listOut); err != nil {
+		return nil, fmt.Errorf("map etcd members: %w", err)
+	}
+	if len(members) != len(s.cpNodes) {
+		return nil, fmt.Errorf("etcd reports %d members but inventory has %d stacked control-plane nodes", len(members), len(s.cpNodes))
+	}
+	byName := make(map[string]bool, len(members))
+	for _, member := range members { byName[member.Name] = true }
+	for _, node := range s.cpNodes {
+		if !byName[node] {
+			return nil, fmt.Errorf("etcd member for control-plane node %s was not discovered", node)
+		}
 	}
 	h := NewHealth(members, s.requireAll)
 	for _, m := range members {
@@ -168,14 +184,20 @@ func parseEtcdStatus(out string) ([]Member, error) {
 	return members, nil
 }
 
-func applyMemberNames(members []Member, listOut string) {
+func applyMemberNames(members []Member, listOut string) error {
 	var list etcdMemberList
 	if err := json.Unmarshal([]byte(listOut), &list); err != nil {
-		return
+		return fmt.Errorf("parse etcd member list: %w", err)
+	}
+	if len(list.Members) == 0 {
+		return fmt.Errorf("etcd member list is empty")
 	}
 	byID := map[uint64]string{}
 	byURL := map[string]string{}
 	for _, m := range list.Members {
+		if m.Name == "" {
+			return fmt.Errorf("etcd member %d has no name", m.ID)
+		}
 		byID[m.ID] = m.Name
 		for _, u := range m.ClientURLs {
 			byURL[u] = m.Name
@@ -186,10 +208,13 @@ func applyMemberNames(members []Member, listOut string) {
 			members[i].Name = name
 			continue
 		}
-		if name, ok := byURL[members[i].Endpoint]; ok {
+		if name, ok := byURL[members[i].Endpoint]; ok && name != "" {
 			members[i].Name = name
+			continue
 		}
+		return fmt.Errorf("cannot map etcd status endpoint %s (member ID %d) to a named member", members[i].Endpoint, members[i].ID)
 	}
+	return nil
 }
 
 // Snapshot takes a snapshot on a control plane node using a short-lived
