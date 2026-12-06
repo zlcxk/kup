@@ -10,14 +10,14 @@ import (
 // kubelets are intentionally left untouched until every API server is done.
 func (o *Orchestrator) runControlPlanePhaseA(ctx context.Context) error {
 	for _, n := range o.RT.ControlPlanes() {
-		if err := o.verifyEtcdAndAPI(ctx, "before upgrading "+n.Name); err != nil {
+		if err := o.verifyEtcdAndAPI(ctx, n.Name, "before upgrading "+n.Name); err != nil {
 			return err
 		}
 		o.Log.Info("upgrading control plane API server", "node", n.Name, "first", n.IsFirstControlPlane())
 		if err := o.runNode(ctx, n, ControlPlaneSteps()); err != nil {
 			return err
 		}
-		if err := o.verifyEtcdAndAPI(ctx, "after upgrading "+n.Name); err != nil {
+		if err := o.verifyEtcdAndAPI(ctx, n.Name, "after upgrading "+n.Name); err != nil {
 			return err
 		}
 	}
@@ -31,7 +31,7 @@ func (o *Orchestrator) runControlPlanePhaseB(ctx context.Context) error {
 		if err := o.runNode(ctx, n, KubeletSteps()); err != nil {
 			return err
 		}
-		if err := o.verifyEtcdAndAPI(ctx, "after kubelet upgrade of "+n.Name); err != nil {
+		if err := o.verifyEtcdAndAPI(ctx, n.Name, "after kubelet upgrade of "+n.Name); err != nil {
 			return err
 		}
 	}
