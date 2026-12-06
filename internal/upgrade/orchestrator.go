@@ -92,7 +92,7 @@ func (o *Orchestrator) execute(ctx context.Context) error {
 			return err
 		}
 	}
-	if err := o.verifyEtcdAndAPI(ctx, "after repository configuration"); err != nil {
+	if err := o.verifyEtcdAndAPI(ctx, "", "after repository configuration"); err != nil {
 		return err
 	}
 
