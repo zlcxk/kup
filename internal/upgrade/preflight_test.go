@@ -1,0 +1,68 @@
+package upgrade
+
+import (
+	"context"
+	"testing"
+
+	"k8s-upgrade/internal/cluster"
+	"k8s-upgrade/internal/config"
+	"k8s-upgrade/internal/fake"
+	"k8s-upgrade/internal/health"
+	"k8s-upgrade/internal/version"
+)
+
+func TestEndpointChecksFailClosed(t *testing.T) {
+	rt := &config.Runtime{Nodes: []config.Node{
+		{Name: "cp-1", Address: "10.0.0.11", Role: config.RoleFirstControlPlane},
+		{Name: "cp-2", Address: "10.0.0.12", Role: config.RoleControlPlane},
+	}}
+	nodes := []cluster.Node{
+		{Name: "cp-1", InternalIP: "10.0.0.11", IsControlPlane: true},
+		{Name: "cp-2", InternalIP: "10.0.0.12", IsControlPlane: true},
+	}
+	tests := []struct {
+		name, endpoint, readErr string
+		want health.Status
+	}{
+		{name: "missing endpoint", want: health.NOT_CHECKED},
+		{name: "read error", endpoint: "https://10.0.0.100:6443", readErr: "kubeconfig unreadable", want: health.NOT_CHECKED},
+		{name: "direct control plane IP", endpoint: "https://10.0.0.11:6443", want: health.FAIL},
+		{name: "direct control plane name", endpoint: "https://cp-2:6443", want: health.FAIL},
+		{name: "invalid scheme", endpoint: "http://10.0.0.100:6443", want: health.FAIL},
+		{name: "VIP", endpoint: "https://10.0.0.100:6443", want: health.PASS},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			results := endpointChecks(context.Background(), rt, nodes, tt.endpoint, tt.readErr)
+			if len(results) != 1 { t.Fatalf("got %d checks, want 1", len(results)) }
+			if results[0].Status != tt.want { t.Fatalf("status=%s, want %s (%s)", results[0].Status, tt.want, results[0].Detail) }
+			if tt.want != health.PASS && !results[0].Blocking() {
+				t.Fatalf("unsafe endpoint result must block: %+v", results[0])
+			}
+		})
+	}
+}
+
+func TestVersionChecksBlockPartialAPIServerObservation(t *testing.T) {
+	cp1 := fake.NewHost("cp-1", "10.0.0.11", "first-control-plane", "1.33.13")
+	env := fake.NewEnv(cp1)
+	rt := &config.Runtime{Nodes: []config.Node{
+		{Name: "cp-1", Address: "10.0.0.11", Role: config.RoleFirstControlPlane},
+		{Name: "cp-2", Address: "10.0.0.12", Role: config.RoleControlPlane},
+	}}
+	obs := &Observation{
+		ServerVersion: version.MustParse("1.33.13"),
+		LocalKubectl: version.MustParse("1.33.13"),
+		ClusterNodes: []cluster.Node{{Name:"cp-1", InternalIP:"10.0.0.11", IsControlPlane:true}},
+	}
+	results := versionChecks(context.Background(), env.Cluster(), rt, obs, false, version.MustParse("1.34.13"))
+	blocking := health.BlockingFailures(results)
+	if len(blocking) == 0 {
+		t.Fatalf("partial API server observation must block; checks=%+v", results)
+	}
+	foundIncomplete := false
+	for _, check := range blocking {
+		if check.ID == "version/ha" { foundIncomplete = true }
+	}
+	if !foundIncomplete { t.Fatalf("missing blocking HA observation result: %+v", blocking) }
+}
