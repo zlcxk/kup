@@ -225,16 +225,24 @@ func Observe(ctx context.Context, rt *config.Runtime, target version.Version,
 	checks = append(checks, engine.ClusterChecks(ctx)...)
 	checks = append(checks, versionChecks(ctx, cl, rt, obs, false, target)...)
 	checks = append(checks, endpointChecks(ctx, rt, nodes, obs.ServerEndpoint, obs.ServerEndpointError)...)
-	if etcdChecker != nil && rt.Config.Etcd.HealthcheckRequired {
-		h, herr := etcdChecker.Health(ctx)
-		if herr != nil {
-			checks = append(checks, health.Result{ID: "etcd/health", Title: "etcd health", Status: health.FAIL, Severity: health.SeverityBlocking, Detail: herr.Error()})
-		} else if rerr := h.Ready(); rerr != nil {
-			checks = append(checks, health.Result{ID: "etcd/health", Title: "etcd health", Status: health.FAIL, Severity: health.SeverityBlocking, Detail: rerr.Error()})
+	if rt.Config.Etcd.HealthcheckRequired {
+		if etcdChecker == nil {
+			checks = append(checks, health.Result{ID: "etcd/health", Title: "etcd health", Status: health.NOT_CHECKED,
+				Severity: health.SeverityBlocking, Detail: "etcd health is required but no etcd checker is configured"})
 		} else {
-			obs.Etcd = h
-			checks = append(checks, health.Result{ID: "etcd/health", Title: "etcd health", Status: health.PASS, Severity: health.SeverityBlocking,
-				Detail: fmt.Sprintf("%d/%d members healthy", h.HealthyCount(), len(h.Members)), Evidence: etcdEvidence(h)})
+			h, herr := etcdChecker.Health(ctx)
+			if herr != nil {
+				checks = append(checks, health.Result{ID: "etcd/health", Title: "etcd health", Status: health.FAIL, Severity: health.SeverityBlocking, Detail: herr.Error()})
+			} else if h == nil {
+				checks = append(checks, health.Result{ID: "etcd/health", Title: "etcd health", Status: health.NOT_CHECKED,
+					Severity: health.SeverityBlocking, Detail: "etcd health checker returned no observation"})
+			} else if rerr := h.Ready(); rerr != nil {
+				checks = append(checks, health.Result{ID: "etcd/health", Title: "etcd health", Status: health.FAIL, Severity: health.SeverityBlocking, Detail: rerr.Error()})
+			} else {
+				obs.Etcd = h
+				checks = append(checks, health.Result{ID: "etcd/health", Title: "etcd health", Status: health.PASS, Severity: health.SeverityBlocking,
+					Detail: fmt.Sprintf("%d/%d members healthy", h.HealthyCount(), len(h.Members)), Evidence: etcdEvidence(h)})
+			}
 		}
 	}
 	obs.Checks = checks
