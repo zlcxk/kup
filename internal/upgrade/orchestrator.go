@@ -237,6 +237,18 @@ func (o *Orchestrator) runNode(ctx context.Context, node config.Node, steps []St
 			continue
 		}
 		verdict, evidence := step.Verify(nctx)
+
+		// An SSH timeout/disconnect cannot prove that the remote process ended.
+		// A matching postcondition is insufficient: apt/dpkg or kubeadm may
+		// still be running after the observed package/image state changed.
+		// Always stop for explicit operator reconciliation before advancing.
+		if prev := nctx.State.Steps[step.ID]; prev != nil &&
+			(prev.Status == state.StepFailed || prev.Status == state.StepInterrupted) &&
+			strings.HasPrefix(strings.ToLower(strings.TrimSpace(prev.Error)), executor.RemoteExecutionUncertainPrefix) {
+			msg := fmt.Sprintf("%s on %s previously ended with an uncertain remote outcome; current verification is %s (%s). Confirm the remote process has exited and reconcile this step in the saved state before resuming", step.ID, node.Name, verdict, evidence)
+			return &NeedsAttentionError{Message: msg}
+		}
+
 		switch verdict {
 		case state.Satisfied:
 			log.Info("step already satisfied", "step", step.ID, "evidence", evidence)
@@ -247,16 +259,6 @@ func (o *Orchestrator) runNode(ctx context.Context, node config.Node, steps []St
 		case state.Unknown:
 			msg := fmt.Sprintf("%s on %s: %s", step.ID, node.Name, evidence)
 			_ = o.Mgr.FailStep(node.Name, step.ID, "needs attention: "+msg)
-			return &NeedsAttentionError{Message: msg}
-		}
-
-		// A previous SSH timeout/disconnect means the remote process may still
-		// be active. Even if the latest read does not yet show completion, do
-		// not issue the same destructive command a second time.
-		if prev := nctx.State.Steps[step.ID]; prev != nil &&
-			(prev.Status == state.StepFailed || prev.Status == state.StepInterrupted) &&
-			strings.HasPrefix(strings.ToLower(strings.TrimSpace(prev.Error)), executor.RemoteExecutionUncertainPrefix) {
-			msg := fmt.Sprintf("%s on %s previously ended with an uncertain remote outcome; inspect the node and process state before retrying (current observation: %s)", step.ID, node.Name, evidence)
 			return &NeedsAttentionError{Message: msg}
 		}
 
