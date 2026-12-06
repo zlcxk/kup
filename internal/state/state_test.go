@@ -39,6 +39,28 @@ func TestStoreSaveLoadAndBackupRecovery(t *testing.T) {
 	if got.Status != StatusApproved {
 		t.Fatalf("recovered status=%s, want previous durable status Approved", got.Status)
 	}
+	// A later save must not rotate the corrupt pre-recovery primary over the
+	// last known-good backup.
+	if err := store.Save(got); err != nil { t.Fatal(err) }
+	if err := os.WriteFile(path, []byte("{corrupt-again"), 0o600); err != nil { t.Fatal(err) }
+	again, recovered, err := store.Load("cluster-a", "1.34.13")
+	if err != nil { t.Fatal(err) }
+	if !recovered || again.Status != StatusApproved {
+		t.Fatalf("valid backup was not retained after recovery: recovered=%t status=%s", recovered, again.Status)
+	}
+}
+
+func TestSafePartRejectsPathTraversal(t *testing.T) {
+	for _, value := range []string{"../escape", "a/b", `C:\\temp`, "-bad", "white space"} {
+		if _, err := safePart(value); err == nil {
+			t.Errorf("safePart(%q) unexpectedly succeeded", value)
+		}
+	}
+	for _, value := range []string{"cluster-a", "1.34.13", "v1.34.13-rc.1"} {
+		if _, err := safePart(value); err != nil {
+			t.Errorf("safePart(%q): %v", value, err)
+		}
+	}
 }
 
 func TestStoreNotFound(t *testing.T) {
