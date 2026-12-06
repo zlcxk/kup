@@ -32,10 +32,13 @@ func repoConfiguredStep() Step {
 			res, err := c.run(executor.OpReadFile, "cat", []string{c.Cfg.Repo.SourceFilePath}, 30*time.Second, true,
 				map[string]string{"path": c.Cfg.Repo.SourceFilePath})
 			if err != nil {
-				return verifiable(state.NotSatisfied, "read source: "+err.Error())
+				return verifiable(state.Unknown, "cannot determine repository source: "+err.Error())
 			}
 			if !res.OK() {
-				return verifiable(state.NotSatisfied, "source file does not exist")
+				if strings.Contains(strings.ToLower(res.Stderr), "no such file or directory") {
+					return verifiable(state.NotSatisfied, "source file does not exist")
+				}
+				return verifiable(state.Unknown, "cannot determine repository source: "+strings.TrimSpace(res.Stderr))
 			}
 			if strings.TrimSpace(res.Stdout) != strings.TrimSpace(want) {
 				return verifiable(state.NotSatisfied, "source file content differs from target minor repository")
@@ -54,13 +57,13 @@ func packagesVerifiedStep() Step {
 		Verify: func(c *NodeContext) (state.Verdict, string) {
 			resolved, err := c.resolvePackages()
 			if err != nil {
-				return verifiable(state.NotSatisfied, err.Error())
+				return verifiable(state.Unknown, "cannot verify approved package availability: "+err.Error())
 			}
 			if diff := comparePackages(resolved, c.Packages); diff != "" {
 				return verifiable(state.NotSatisfied, diff)
 			}
 			if err := c.Repo.SimulateInstall(c.Ctx, c.packageMap()); err != nil {
-				return verifiable(state.NotSatisfied, "simulated install failed: "+err.Error())
+				return verifiable(state.Unknown, "cannot verify simulated package installation: "+err.Error())
 			}
 			return verifiable(state.Satisfied, formatPackages(c.Packages))
 		},
@@ -93,7 +96,7 @@ func kubeadmInstalledStep() Step {
 		Verify: func(c *NodeContext) (state.Verdict, string) {
 			got, err := c.Repo.PackageVersion(c.Ctx, "kubeadm")
 			if err != nil {
-				return verifiable(state.NotSatisfied, "query kubeadm: "+err.Error())
+				return verifiable(state.Unknown, "cannot query kubeadm package version: "+err.Error())
 			}
 			want := c.Packages["kubeadm"]
 			if got == want {
@@ -116,7 +119,7 @@ func kubeadmUpgradedStep() Step {
 				// the target kubelet package implies it already ran.
 				got, err := c.Repo.PackageVersion(c.Ctx, "kubelet")
 				if err != nil {
-					return verifiable(state.NotSatisfied, "query kubelet: "+err.Error())
+					return verifiable(state.Unknown, "cannot query kubelet package version: "+err.Error())
 				}
 				if got == c.Packages["kubelet"] {
 					return verifiable(state.Satisfied, "kubelet already at target, kubeadm upgrade node considered done")
@@ -125,9 +128,15 @@ func kubeadmUpgradedStep() Step {
 			}
 			image, err := c.Cluster.PodImage(c.Ctx, "kube-system", "kube-apiserver-"+c.Node.Name)
 			if err != nil {
-				return verifiable(state.NotSatisfied, "kube-apiserver pod not readable: "+err.Error())
+				return verifiable(state.Unknown, "cannot read kube-apiserver pod: "+err.Error())
+			}
+			if strings.TrimSpace(image) == "" {
+				return verifiable(state.Unknown, "kube-apiserver image is empty")
 			}
 			tag := imageTag(image)
+			if tag == "" {
+				return verifiable(state.Unknown, "cannot determine kube-apiserver image version from "+image)
+			}
 			if tag == c.Target.Short() {
 				return verifiable(state.Satisfied, image)
 			}
@@ -173,7 +182,7 @@ func drainedStep() Step {
 		Verify: func(c *NodeContext) (state.Verdict, string) {
 			node, err := c.Cluster.Node(c.Ctx, c.Node.Name)
 			if err != nil {
-				return verifiable(state.NotSatisfied, "read node: "+err.Error())
+				return verifiable(state.Unknown, "cannot read node state: "+err.Error())
 			}
 			if !node.Unschedulable {
 				return verifiable(state.NotSatisfied, "node is schedulable")
@@ -209,7 +218,7 @@ func kubeletInstalledStep() Step {
 			for _, pkg := range c.managedPackages() {
 				got, err := c.Repo.PackageVersion(c.Ctx, pkg)
 				if err != nil {
-					return verifiable(state.NotSatisfied, "query "+pkg+": "+err.Error())
+					return verifiable(state.Unknown, "cannot query "+pkg+" package version: "+err.Error())
 				}
 				if got != c.Packages[pkg] {
 					return verifiable(state.NotSatisfied, fmt.Sprintf("%s installed=%q target=%q", pkg, got, c.Packages[pkg]))
@@ -229,7 +238,7 @@ func kubeletRestartedStep() Step {
 		Verify: func(c *NodeContext) (state.Verdict, string) {
 			active, err := c.serviceActive()
 			if err != nil {
-				return verifiable(state.NotSatisfied, "systemctl: "+err.Error())
+				return verifiable(state.Unknown, "cannot determine kubelet service state: "+err.Error())
 			}
 			if !active {
 				return verifiable(state.NotSatisfied, "kubelet is not active")
@@ -300,10 +309,10 @@ func verifiedStep() Step {
 		ID: state.StepVerified,
 		Verify: func(c *NodeContext) (state.Verdict, string) {
 			if c.Gate == nil {
-				return verifiable(state.NotSatisfied, "no cluster gate configured")
+				return verifiable(state.Unknown, "no cluster gate configured; cannot verify safety gates")
 			}
 			if err := c.Gate(c); err != nil {
-				return verifiable(state.NotSatisfied, err.Error())
+				return verifiable(state.Unknown, "cluster health gate could not be verified: "+err.Error())
 			}
 			return verifiable(state.Satisfied, "etcd and API server healthy")
 		},
