@@ -49,10 +49,13 @@ func TestEndpointChecksFailClosed(t *testing.T) {
 func TestVersionChecksBlockPartialAPIServerObservation(t *testing.T) {
 	cp1 := fake.NewHost("cp-1", "10.0.0.11", "first-control-plane", "1.33.13")
 	env := fake.NewEnv(cp1)
-	rt := &config.Runtime{Nodes: []config.Node{
-		{Name: "cp-1", Address: "10.0.0.11", Role: config.RoleFirstControlPlane},
-		{Name: "cp-2", Address: "10.0.0.12", Role: config.RoleControlPlane},
-	}}
+	rt := &config.Runtime{
+		Config: &config.Config{},
+		Nodes: []config.Node{
+			{Name: "cp-1", Address: "10.0.0.11", Role: config.RoleFirstControlPlane},
+			{Name: "cp-2", Address: "10.0.0.12", Role: config.RoleControlPlane},
+		},
+	}
 	obs := &Observation{
 		ServerVersion: version.MustParse("1.33.13"),
 		LocalKubectl: version.MustParse("1.33.13"),
