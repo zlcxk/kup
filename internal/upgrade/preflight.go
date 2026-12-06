@@ -472,7 +472,7 @@ func versionChecks(ctx context.Context, cl cluster.Client, rt *config.Runtime, o
 	expectedControlPlanes := len(rt.ControlPlanes())
 	if expectedControlPlanes == 0 || len(controlPlanes) != expectedControlPlanes {
 		out = append(out, health.Result{
-			ID: "version/ha", Title: "HA API server observation", Status: health.FAIL,
+			ID: "version/controlplane-count", Title: "Control-plane node observation", Status: health.FAIL,
 			Severity: health.SeverityBlocking,
 			Detail: fmt.Sprintf("observed %d control-plane nodes but inventory expects %d; API server versions cannot be fully verified", len(controlPlanes), expectedControlPlanes),
 		})
