@@ -376,12 +376,24 @@ func (o *Orchestrator) verifyEtcdAndAPI(ctx context.Context, node, when string) 
 }
 
 func (o *Orchestrator) assertAPIServers(ctx context.Context) error {
+	nodes, err := o.Client.Nodes(ctx)
+	if err != nil {
+		return fmt.Errorf("list nodes while verifying API servers: %w", err)
+	}
+	observed := 0
+	for _, n := range nodes {
+		if n.IsControlPlane { observed++ }
+	}
+	expected := len(o.RT.ControlPlanes())
+	if expected == 0 || observed != expected {
+		return fmt.Errorf("API server verification incomplete: observed %d control-plane nodes, inventory expects %d", observed, expected)
+	}
 	engine := health.New(o.Client, o.RT.Config, o.Plan.Target, o.Log)
 	results := engine.ControlPlaneVersionChecks(ctx)
 	o.recordChecks(results)
 	for _, r := range results {
-		if r.Status == health.FAIL {
-			return fmt.Errorf("API server version check failed: %s: %s", r.Title, r.Detail)
+		if r.Blocking() {
+			return fmt.Errorf("API server version check failed or could not be verified: %s: %s", r.Title, r.Detail)
 		}
 	}
 	return nil
