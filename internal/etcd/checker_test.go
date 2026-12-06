@@ -80,3 +80,25 @@ func TestHealthByNode(t *testing.T) {
 		t.Fatalf("cp-2 should be unhealthy: %+v", m)
 	}
 }
+
+func TestMemberOnNodeDistinguishesMissingFromUnhealthy(t *testing.T) {
+	members, err := parseEtcdStatus(statusJSON)
+	if err != nil { t.Fatal(err) }
+	if err := applyMemberNames(members, memberJSON); err != nil { t.Fatal(err) }
+	h := NewHealth(members, false)
+
+	cp2, found := h.MemberOnNode("cp-2")
+	if !found { t.Fatal("cp-2 member should be found even when unhealthy") }
+	if cp2.Healthy { t.Fatal("cp-2 should be unhealthy in the fixture") }
+
+	if _, found := h.MemberOnNode("cp-missing"); found {
+		t.Fatal("unknown node must not match an etcd member")
+	}
+}
+
+func TestApplyMemberNamesRejectsIncompleteMapping(t *testing.T) {
+	members := []Member{{ID: 99, Endpoint: "https://10.0.0.99:2379"}}
+	if err := applyMemberNames(members, memberJSON); err == nil {
+		t.Fatal("expected missing member mapping to fail")
+	}
+}
