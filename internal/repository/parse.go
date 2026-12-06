@@ -54,6 +54,20 @@ func ParsePolicy(out string) map[string]Policy {
 	return result
 }
 
+// VersionUnavailableError means APT returned a valid policy observation,
+// but the approved Kubernetes version is not among the available versions.
+type VersionUnavailableError struct {
+	Target    string
+	Candidate string
+}
+
+func (e *VersionUnavailableError) Error() string {
+	if e == nil {
+		return "APT repository does not provide the requested version"
+	}
+	return fmt.Sprintf("APT repository does not provide %s (candidate: %q)", e.Target, e.Candidate)
+}
+
 // SelectExact picks the concrete APT version that implements target.
 // Repository versions are usually "<upstream>-<packaging>" (e.g. 1.34.13-1.1),
 // so a plain string equality check is not enough.
