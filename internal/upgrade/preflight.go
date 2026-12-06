@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/url"
 	"sort"
 	"strconv"
@@ -31,8 +32,10 @@ type Observation struct {
 	ExpectedStart  version.Version
 	ServerVersion  version.Version
 	LocalKubectl   version.Version
-	ServerEndpoint string
-	ClusterNodes   []cluster.Node
+	ServerEndpoint      string
+	ServerEndpointError string
+	LocalKubectlError   string
+	ClusterNodes        []cluster.Node
 	Facts          map[string]health.Facts
 	Etcd           *etcd.Health
 	Packages       map[string]map[string]string
@@ -81,12 +84,20 @@ func Collect(ctx context.Context, rt *config.Runtime, target version.Version,
 	}
 	obs.ServerVersion = sv
 
-	if lv, lerr := cl.LocalVersion(ctx); lerr == nil {
-		if parsed, perr := version.Parse(lv); perr == nil {
-			obs.LocalKubectl = parsed
-		}
+	lv, lerr := cl.LocalVersion(ctx)
+	if lerr != nil {
+		obs.LocalKubectlError = lerr.Error()
+	} else if parsed, perr := version.Parse(lv); perr != nil {
+		obs.LocalKubectlError = fmt.Sprintf("parse local kubectl version %q: %v", lv, perr)
+	} else {
+		obs.LocalKubectl = parsed
 	}
-	obs.ServerEndpoint, _ = cl.ServerEndpoint(ctx)
+	endpoint, endpointErr := cl.ServerEndpoint(ctx)
+	if endpointErr != nil {
+		obs.ServerEndpointError = endpointErr.Error()
+	} else {
+		obs.ServerEndpoint = strings.TrimSpace(endpoint)
+	}
 
 	nodes, err := cl.Nodes(ctx)
 	if err != nil {
@@ -96,7 +107,7 @@ func Collect(ctx context.Context, rt *config.Runtime, target version.Version,
 
 	var checks []health.Result
 	checks = append(checks, inventoryChecks(rt, nodes)...)
-	checks = append(checks, endpointChecks(rt, obs.ServerEndpoint)...)
+	checks = append(checks, endpointChecks(ctx, rt, nodes, obs.ServerEndpoint, obs.ServerEndpointError)...)
 
 	// Per-node facts, keyring and package resolution.
 	for _, n := range rt.Nodes {
@@ -417,58 +428,77 @@ func versionChecks(ctx context.Context, cl cluster.Client, rt *config.Runtime, o
 		}
 	}
 
-	if !obs.LocalKubectl.IsZero() {
-		if err := version.CheckKubectl(obs.LocalKubectl, obs.ServerVersion); err != nil {
-			out = append(out, health.Result{ID: "version/kubectl", Title: "Local kubectl skew", Status: health.FAIL, Severity: health.SeverityWarning, Detail: err.Error()})
-		} else {
-			out = append(out, health.Result{ID: "version/kubectl", Title: "Local kubectl skew", Status: health.PASS, Detail: obs.LocalKubectl.String()})
+	if obs.LocalKubectl.IsZero() {
+		detail := "local kubectl version could not be determined"
+		if obs.LocalKubectlError != "" {
+			detail += ": " + obs.LocalKubectlError
 		}
+		out = append(out, health.Result{
+			ID: "version/kubectl", Title: "Local kubectl skew", Status: health.NOT_CHECKED,
+			Severity: health.SeverityBlocking, Detail: detail,
+		})
+	} else if err := version.CheckKubectl(obs.LocalKubectl, obs.ServerVersion); err != nil {
+		out = append(out, health.Result{
+			ID: "version/kubectl", Title: "Local kubectl skew", Status: health.FAIL,
+			Severity: health.SeverityBlocking, Detail: err.Error(),
+		})
+	} else {
+		out = append(out, health.Result{ID: "version/kubectl", Title: "Local kubectl skew", Status: health.PASS, Detail: obs.LocalKubectl.String()})
 	}
 
 	var apiservers []version.Version
+	var controlPlanes []cluster.Node
 	for _, n := range obs.ClusterNodes {
-		v, err := version.Parse(n.KubeletVersion)
-		if err != nil {
-			out = append(out, health.Result{ID: "version/kubelet/" + n.Name, Title: "kubelet version (" + n.Name + ")", Status: health.FAIL, Severity: health.SeverityBlocking, Detail: "unparseable " + n.KubeletVersion})
-			continue
-		}
-		if err := version.CheckKubelet(obs.ServerVersion, v); err != nil {
-			out = append(out, health.Result{ID: "version/kubelet/" + n.Name, Title: "kubelet version (" + n.Name + ")", Status: health.FAIL, Severity: health.SeverityBlocking, Detail: err.Error()})
-		}
-		if strict && v.Minor != expected.Minor {
-			out = append(out, health.Result{
-				ID: "version/start/" + n.Name, Title: "Stage start consistency (" + n.Name + ")", Status: health.FAIL, Severity: health.SeverityBlocking,
-				Detail: fmt.Sprintf("kubelet is %s but the stage starts at %s; if a previous upgrade was interrupted, use `k8s-upgrade resume --version %s`", v, expected, target),
-			})
-		}
-		if strict && v.Minor == expected.Minor && v.Patch != expected.Patch {
-			out = append(out, health.Result{
-				ID: "version/patch/" + n.Name, Title: "Patch drift (" + n.Name + ")", Status: health.FAIL, Severity: health.SeverityWarning,
-				Detail: fmt.Sprintf("kubelet patch %s differs from expected current %s", v, expected),
-			})
+		if n.IsControlPlane {
+			controlPlanes = append(controlPlanes, n)
 		}
 	}
-	// Per-node API server versions, used for HA skew.
-	for _, n := range obs.ClusterNodes {
-		if !n.IsControlPlane {
-			continue
-		}
+	expectedControlPlanes := len(rt.ControlPlanes())
+	if expectedControlPlanes == 0 || len(controlPlanes) != expectedControlPlanes {
+		out = append(out, health.Result{
+			ID: "version/ha", Title: "HA API server observation", Status: health.FAIL,
+			Severity: health.SeverityBlocking,
+			Detail: fmt.Sprintf("observed %d control-plane nodes but inventory expects %d; API server versions cannot be fully verified", len(controlPlanes), expectedControlPlanes),
+		})
+	}
+	for _, n := range controlPlanes {
+		id := "version/apiserver/" + n.Name
 		image, err := cl.PodImage(ctx, "kube-system", "kube-apiserver-"+n.Name)
-		if err != nil || image == "" {
+		if err != nil {
+			out = append(out, health.Result{ID: id, Title: "API server version (" + n.Name + ")", Status: health.NOT_CHECKED,
+				Severity: health.SeverityBlocking, Detail: "cannot read kube-apiserver pod: " + err.Error()})
 			continue
 		}
-		if tag := cluster.ImageTag(image); tag != "" {
-			if v, perr := version.Parse(tag); perr == nil {
-				apiservers = append(apiservers, v)
-			}
+		if strings.TrimSpace(image) == "" {
+			out = append(out, health.Result{ID: id, Title: "API server version (" + n.Name + ")", Status: health.NOT_CHECKED,
+				Severity: health.SeverityBlocking, Detail: "kube-apiserver image is empty"})
+			continue
 		}
+		tag := cluster.ImageTag(image)
+		if tag == "" {
+			out = append(out, health.Result{ID: id, Title: "API server version (" + n.Name + ")", Status: health.NOT_CHECKED,
+				Severity: health.SeverityBlocking, Detail: fmt.Sprintf("cannot extract a version tag from image %q", image)})
+			continue
+		}
+		v, perr := version.Parse(tag)
+		if perr != nil {
+			out = append(out, health.Result{ID: id, Title: "API server version (" + n.Name + ")", Status: health.NOT_CHECKED,
+				Severity: health.SeverityBlocking, Detail: fmt.Sprintf("cannot parse image version %q: %v", tag, perr)})
+			continue
+		}
+		apiservers = append(apiservers, v)
+		out = append(out, health.Result{ID: id, Title: "API server version (" + n.Name + ")", Status: health.PASS, Detail: v.String()})
 	}
-	if len(apiservers) > 1 {
+	if expectedControlPlanes > 0 && len(apiservers) == expectedControlPlanes {
 		if err := version.CheckHA(apiservers); err != nil {
 			out = append(out, health.Result{ID: "version/ha", Title: "HA API server skew", Status: health.FAIL, Severity: health.SeverityBlocking, Detail: err.Error()})
 		} else {
 			out = append(out, health.Result{ID: "version/ha", Title: "HA API server skew", Status: health.PASS, Detail: fmt.Sprintf("%d API servers within one minor", len(apiservers))})
 		}
+	} else {
+		out = append(out, health.Result{ID: "version/ha", Title: "HA API server skew", Status: health.NOT_CHECKED,
+			Severity: health.SeverityBlocking,
+			Detail: fmt.Sprintf("only %d of %d API server versions were verified; HA skew check is incomplete", len(apiservers), expectedControlPlanes)})
 	}
 	return out
 }
@@ -522,27 +552,80 @@ func inventoryChecks(rt *config.Runtime, nodes []cluster.Node) []health.Result {
 	return out
 }
 
-func endpointChecks(rt *config.Runtime, endpoint string) []health.Result {
-	if endpoint == "" {
-		return []health.Result{{ID: "endpoint", Title: "Kubeconfig endpoint", Status: health.NOT_CHECKED, Detail: "could not read kubeconfig server"}}
+func endpointChecks(ctx context.Context, rt *config.Runtime, nodes []cluster.Node, endpoint, readErr string) []health.Result {
+	blocking := health.SeverityBlocking
+	if readErr != "" {
+		return []health.Result{{ID: "endpoint", Title: "Kubeconfig endpoint", Status: health.NOT_CHECKED,
+			Severity: blocking, Detail: "cannot read kubeconfig API server endpoint: " + readErr}}
+	}
+	if strings.TrimSpace(endpoint) == "" {
+		return []health.Result{{ID: "endpoint", Title: "Kubeconfig endpoint", Status: health.NOT_CHECKED,
+			Severity: blocking, Detail: "kubeconfig server endpoint is empty"}}
 	}
 	u, err := url.Parse(endpoint)
-	if err != nil {
-		return []health.Result{{ID: "endpoint", Title: "Kubeconfig endpoint", Status: health.FAIL, Severity: health.SeverityWarning, Detail: "unparseable endpoint " + endpoint}}
+	if err != nil || u.Scheme != "https" || u.Hostname() == "" {
+		return []health.Result{{ID: "endpoint", Title: "Kubeconfig endpoint", Status: health.FAIL,
+			Severity: blocking, Detail: "invalid kubeconfig API server endpoint " + endpoint + "; expected an https URL with a host"}}
 	}
-	host := u.Hostname()
+	host := strings.TrimSpace(u.Hostname())
 	for _, n := range rt.Nodes {
-		if !n.IsControlPlane() {
-			continue
+		if n.IsControlPlane() && (strings.EqualFold(host, n.Address) || strings.EqualFold(host, n.Name)) {
+			return []health.Result{{ID: "endpoint", Title: "Kubeconfig endpoint", Status: health.FAIL, Severity: blocking,
+				Detail: fmt.Sprintf("kubeconfig points directly at control plane node %s (%s); use the API load balancer/VIP", n.Name, host)}}
 		}
-		if host == n.Address || host == n.Name {
-			return []health.Result{{
-				ID: "endpoint", Title: "Kubeconfig endpoint", Status: health.FAIL, Severity: health.SeverityBlocking,
-				Detail: fmt.Sprintf("kubeconfig points directly at control plane node %s (%s); use the API load balancer/VIP so the upgrade does not lose API access", n.Name, host),
-			}}
+	}
+	for _, n := range nodes {
+		if n.IsControlPlane && n.InternalIP != "" && strings.EqualFold(host, n.InternalIP) {
+			return []health.Result{{ID: "endpoint", Title: "Kubeconfig endpoint", Status: health.FAIL, Severity: blocking,
+				Detail: fmt.Sprintf("kubeconfig points directly at control plane node %s (%s); use the API load balancer/VIP", n.Name, host)}}
+		}
+	}
+
+	endpointIPs, resolveErr := resolveEndpointIPs(ctx, host)
+	if resolveErr != nil {
+		return []health.Result{{ID: "endpoint", Title: "Kubeconfig endpoint", Status: health.MANUAL,
+			Severity: blocking, Detail: fmt.Sprintf("cannot resolve API endpoint host %q to verify it is not a control-plane address: %v", host, resolveErr)}}
+	}
+	controlPlaneIPs := map[string]string{}
+	for _, n := range rt.Nodes {
+		if n.IsControlPlane() {
+			if ip := net.ParseIP(n.Address); ip != nil {
+				controlPlaneIPs[ip.String()] = n.Name
+			}
+		}
+	}
+	for _, n := range nodes {
+		if n.IsControlPlane && n.InternalIP != "" {
+			if ip := net.ParseIP(n.InternalIP); ip != nil {
+				controlPlaneIPs[ip.String()] = n.Name
+			}
+		}
+	}
+	for _, ip := range endpointIPs {
+		if name, found := controlPlaneIPs[ip.String()]; found {
+			return []health.Result{{ID: "endpoint", Title: "Kubeconfig endpoint", Status: health.FAIL, Severity: blocking,
+				Detail: fmt.Sprintf("kubeconfig endpoint %s resolves to control plane node %s (%s); use the API load balancer/VIP", endpoint, name, ip)}}
 		}
 	}
 	return []health.Result{{ID: "endpoint", Title: "Kubeconfig endpoint", Status: health.PASS, Detail: endpoint}}
+}
+
+func resolveEndpointIPs(ctx context.Context, host string) ([]net.IP, error) {
+	if ip := net.ParseIP(host); ip != nil {
+		return []net.IP{ip}, nil
+	}
+	addrs, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+	if err != nil {
+		return nil, err
+	}
+	if len(addrs) == 0 {
+		return nil, fmt.Errorf("DNS lookup returned no addresses")
+	}
+	out := make([]net.IP, 0, len(addrs))
+	for _, addr := range addrs {
+		out = append(out, addr.IP)
+	}
+	return out, nil
 }
 
 func kubeProxyChecks(ctx context.Context, cl cluster.Client, cfg *config.Config) []health.Result {
