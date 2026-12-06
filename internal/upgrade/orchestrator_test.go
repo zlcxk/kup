@@ -3,6 +3,7 @@ package upgrade_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"os"
@@ -466,6 +467,14 @@ type uncertainOnceExecutor struct {
 	op executor.Op
 	fired bool
 	attempts int
+}
+
+func (e *uncertainOnceExecutor) FetchFile(ctx context.Context, remotePath, localPath string) error {
+	fetcher, ok := e.Executor.(executor.FileFetcher)
+	if !ok {
+		return fmt.Errorf("wrapped executor does not support file fetching")
+	}
+	return fetcher.FetchFile(ctx, remotePath, localPath)
 }
 
 func (e *uncertainOnceExecutor) Run(ctx context.Context, cmd executor.Command) (*executor.Result, error) {
