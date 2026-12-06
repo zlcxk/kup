@@ -47,6 +47,18 @@ func (s *Store) clusterDir(cluster string) (string, error) {
 	return filepath.Join(s.dir, c), nil
 }
 
+
+ // StagePath returns the persisted path for a stage. It returns an empty
+ // string for invalid cluster or target components; callers performing
+ // operational reads/writes should use Load or Save to retain the error.
+ func (s *Store) StagePath(cluster, target string) string {
+	path, err := s.stagePath(cluster, target)
+	if err != nil {
+		return ""
+	}
+	return path
+ }
+
 func (s *Store) stagePath(cluster, target string) (string, error) {
 	dir, err := s.clusterDir(cluster)
 	if err != nil { return "", err }
