@@ -460,3 +460,57 @@ func TestRepositoryDriftAfterApprovalBlocks(t *testing.T) {
 		}
 	}
 }
+
+type uncertainOnceExecutor struct {
+	executor.Executor
+	op executor.Op
+	fired bool
+	attempts int
+}
+
+func (e *uncertainOnceExecutor) Run(ctx context.Context, cmd executor.Command) (*executor.Result, error) {
+	if cmd.Op == e.op {
+		e.attempts++
+		if !e.fired {
+			e.fired = true
+			return nil, &executor.RemoteExecutionUncertainError{Cause: errors.New("simulated SSH disconnect")}
+		}
+	}
+	return e.Executor.Run(ctx, cmd)
+}
+
+func TestResumeDoesNotReplayUncertainKubeadmApply(t *testing.T) {
+	h := newHarness(t, nil)
+	obs := h.preflight()
+	plan := h.plan(obs)
+	st := h.newStage(plan, obs)
+
+	wrapped := &uncertainOnceExecutor{Executor: h.execs["cp-1"], op: executor.OpKubeadmApply}
+	h.execs["cp-1"] = wrapped
+
+	mgr, err := h.run(plan, st)
+	if err == nil {
+		t.Fatal("expected an uncertain remote execution to require attention")
+	}
+	var attention *upgrade.NeedsAttentionError
+	if !errors.As(err, &attention) {
+		t.Fatalf("expected NeedsAttentionError, got %T: %v", err, err)
+	}
+	if mgr.Stage().Status != state.StatusAttention {
+		t.Fatalf("stage status=%s, want NeedsAttention", mgr.Stage().Status)
+	}
+	if wrapped.attempts != 1 {
+		t.Fatalf("kubeadm apply attempts=%d, want 1", wrapped.attempts)
+	}
+
+	_, err = h.run(plan, mgr.Stage())
+	if err == nil || !errors.As(err, &attention) {
+		t.Fatalf("resume should remain blocked for manual reconciliation, got %v", err)
+	}
+	if wrapped.attempts != 1 {
+		t.Fatalf("resume replayed kubeadm apply; attempts=%d", wrapped.attempts)
+	}
+	if got := countOps(h.hosts["cp-1"], executor.OpKubeadmApply); got != 0 {
+		t.Fatalf("uncertain apply was executed again by fake host (count=%d)", got)
+	}
+}
