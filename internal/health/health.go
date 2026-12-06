@@ -40,7 +40,20 @@ type Result struct {
 	Evidence []string
 }
 
-func (r Result) Blocking() bool { return r.Status == FAIL && r.Severity == SeverityBlocking }
+// Blocking treats an unverified required check as unsafe, not as success.
+// Optional checks must use warning/info severity so NOT_CHECKED remains visible
+// without preventing an upgrade.
+func (r Result) Blocking() bool {
+	if r.Severity != SeverityBlocking {
+		return false
+	}
+	switch r.Status {
+	case FAIL, NOT_CHECKED, MANUAL:
+		return true
+	default:
+		return false
+	}
+}
 
 // BlockingFailures returns failures that must stop the upgrade.
 func BlockingFailures(results []Result) []Result {
