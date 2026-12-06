@@ -2,6 +2,7 @@ package executor
 
 import (
 	"context"
+	"errors"
 	"os"
 	"strings"
 	"testing"
@@ -126,5 +127,16 @@ func TestHelperProcess(t *testing.T) {
 	case "sleep":
 		time.Sleep(5 * time.Second)
 		os.Exit(0)
+	}
+}
+
+func TestRemoteExecutionUncertainError(t *testing.T) {
+	cause := errors.New("ssh disconnected")
+	err := &RemoteExecutionUncertainError{Cause: cause}
+	if !strings.HasPrefix(err.Error(), RemoteExecutionUncertainPrefix) {
+		t.Fatalf("unexpected error prefix: %v", err)
+	}
+	if !errors.Is(err, cause) {
+		t.Fatalf("underlying cause was not preserved: %v", err)
 	}
 }
