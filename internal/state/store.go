@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
 )
 
 var ErrNotFound = errors.New("upgrade state not found")
@@ -28,6 +29,13 @@ func NewStore(dir string) *Store { return &Store{dir: dir} }
 func safePart(s string) (string, error) {
 	if s == "" || s == "." || s == ".." || filepath.Base(s) != s || strings.ContainsAny(s, "/\\\\") {
 		return "", fmt.Errorf("invalid state path component %q", s)
+	}
+	for i, r := range s {
+		allowed := r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' ||
+			r >= '0' && r <= '9' || r == '.' || r == '_' || r == '-'
+		if !allowed || (i == 0 && !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9')) {
+			return "", fmt.Errorf("invalid state path component %q", s)
+		}
 	}
 	return s, nil
 }
@@ -85,7 +93,7 @@ func (s *Store) Load(cluster, target string) (*StageState, bool, error) {
 	data, err := os.ReadFile(path)
 	if err == nil {
 		var st StageState
-		if uerr := json.Unmarshal(data, &st); uerr == nil && st.Cluster == cluster && st.TargetVersion == target {
+		if uerr := json.Unmarshal(data, &st); uerr == nil && st.Cluster == cluster && st.TargetVersion == target && supportedSchema(st.SchemaVersion) {
 			normalizeStage(&st)
 			return &st, false, nil
 		}
@@ -94,8 +102,13 @@ func (s *Store) Load(cluster, target string) (*StageState, bool, error) {
 	bak, berr := os.ReadFile(path+".bak")
 	if berr == nil {
 		var st StageState
-		if uerr := json.Unmarshal(bak, &st); uerr == nil && st.Cluster == cluster && st.TargetVersion == target {
+		if uerr := json.Unmarshal(bak, &st); uerr == nil && st.Cluster == cluster && st.TargetVersion == target && supportedSchema(st.SchemaVersion) {
 			normalizeStage(&st)
+			// Restore the primary file without rotating the corrupt primary
+			// over the only known-good backup.
+			if rerr := writeOne(path, bak, 0o600); rerr != nil {
+				return nil, false, fmt.Errorf("restore stage state from backup: %w", rerr)
+			}
 			return &st, true, nil
 		}
 	}
@@ -149,6 +162,8 @@ func (s *Store) ListStages(cluster string) ([]*StageState, []error) {
 	}
 	return stages, errs
 }
+
+func supportedSchema(v int) bool { return v == 0 || v == 1 }
 
 func normalizeStage(st *StageState) {
 	if st.SchemaVersion == 0 { st.SchemaVersion = 1 }
