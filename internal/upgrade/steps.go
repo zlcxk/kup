@@ -245,7 +245,7 @@ func kubeletRestartedStep() Step {
 			}
 			node, err := c.Cluster.Node(c.Ctx, c.Node.Name)
 			if err != nil {
-				return verifiable(state.NotSatisfied, "read node: "+err.Error())
+				return verifiable(state.Unknown, "cannot read node state: "+err.Error())
 			}
 			if node.KubeletVersion == c.Target.Short() || strings.TrimPrefix(node.KubeletVersion, "v") == c.Target.String() {
 				return verifiable(state.Satisfied, "kubelet active at "+node.KubeletVersion)
@@ -287,7 +287,7 @@ func nodeReadyStep() Step {
 		Verify: func(c *NodeContext) (state.Verdict, string) {
 			node, err := c.Cluster.Node(c.Ctx, c.Node.Name)
 			if err != nil {
-				return verifiable(state.NotSatisfied, "read node: "+err.Error())
+				return verifiable(state.Unknown, "cannot read node state: "+err.Error())
 			}
 			if !node.Ready {
 				return verifiable(state.NotSatisfied, "node is NotReady")
@@ -334,7 +334,7 @@ func uncordonedStep() Step {
 		Verify: func(c *NodeContext) (state.Verdict, string) {
 			node, err := c.Cluster.Node(c.Ctx, c.Node.Name)
 			if err != nil {
-				return verifiable(state.NotSatisfied, "read node: "+err.Error())
+				return verifiable(state.Unknown, "cannot read node state: "+err.Error())
 			}
 			if node.Unschedulable {
 				return verifiable(state.NotSatisfied, "node is still cordoned")
