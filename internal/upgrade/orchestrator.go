@@ -304,17 +304,29 @@ func (o *Orchestrator) repoFor(ex executor.Executor, node config.Node) *reposito
 // --- gates and verification -------------------------------------------------
 
 func (o *Orchestrator) gateForNode(ctx context.Context, node string) error {
-	if o.Etcd != nil && o.RT.Config.Etcd.HealthcheckRequired {
+	if o.RT.Config.Etcd.HealthcheckRequired {
+		if o.Etcd == nil {
+			return fmt.Errorf("etcd health is required but no etcd checker is configured")
+		}
 		h, err := o.Etcd.Health(ctx)
 		if err != nil {
 			return fmt.Errorf("etcd health: %w", err)
 		}
+		if h == nil {
+			return fmt.Errorf("etcd health checker returned no observation")
+		}
 		if err := h.Ready(); err != nil {
 			return err
 		}
-		if o.RT.Config.Etcd.Type == config.EtcdStacked {
-			if m, found := h.HealthyOnNode(node); found && !m.Healthy {
-				return fmt.Errorf("etcd member on %s is unhealthy: %s", node, m.Error)
+		if o.RT.Config.Etcd.Type == config.EtcdStacked && node != "" {
+			if n, ok := o.RT.NodeByName(node); ok && n.IsControlPlane() {
+				m, found := h.MemberOnNode(node)
+				if !found {
+					return fmt.Errorf("etcd member for control-plane node %s was not found; refusing to continue", node)
+				}
+				if !m.Healthy {
+					return fmt.Errorf("etcd member on %s is unhealthy: %s", node, m.Error)
+				}
 			}
 		}
 	}
@@ -322,8 +334,14 @@ func (o *Orchestrator) gateForNode(ctx context.Context, node string) error {
 	if err != nil {
 		return fmt.Errorf("API server readyz: %w", err)
 	}
+	if len(checks) == 0 {
+		return fmt.Errorf("API server readyz returned no checks")
+	}
 	var bad []string
 	for _, c := range checks {
+		if strings.TrimSpace(c.Name) == "" {
+			return fmt.Errorf("API server readyz returned a check with no name")
+		}
 		if !c.OK {
 			bad = append(bad, c.Name)
 		}
@@ -334,8 +352,8 @@ func (o *Orchestrator) gateForNode(ctx context.Context, node string) error {
 	return nil
 }
 
-func (o *Orchestrator) verifyEtcdAndAPI(ctx context.Context, when string) error {
-	if err := o.gateForNode(ctx, ""); err != nil {
+func (o *Orchestrator) verifyEtcdAndAPI(ctx context.Context, node, when string) error {
+	if err := o.gateForNode(ctx, node); err != nil {
 		return fmt.Errorf("cluster verification %s: %w", when, err)
 	}
 	return nil
