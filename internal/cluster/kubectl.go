@@ -160,30 +160,65 @@ func (k *Kubectl) ReadyZ(ctx context.Context) ([]ReadyCheck, error) {
 	if err != nil {
 		return nil, err
 	}
+	return parseReadyZ(res.Stdout)
+}
+
+// parseReadyZ accepts only the verbose readyz format with a recognized final
+// summary. Unknown or empty output is an observation failure, never success.
+func parseReadyZ(output string) ([]ReadyCheck, error) {
 	var checks []ReadyCheck
-	for _, line := range strings.Split(res.Stdout, "\n") {
+	passed, failed := false, false
+	for _, line := range strings.Split(output, "\n") {
 		line = strings.TrimSpace(line)
 		if line == "" {
 			continue
 		}
 		switch {
+		case line == "readyz check passed":
+			passed = true
+		case line == "readyz check failed":
+			failed = true
 		case strings.HasPrefix(line, "[+]"):
-			fields := strings.Fields(line[3:])
-			if len(fields) > 0 {
-				checks = append(checks, ReadyCheck{Name: fields[0], OK: true})
+			fields := strings.Fields(strings.TrimSpace(line[3:]))
+			if len(fields) < 2 || fields[1] != "ok" {
+				return nil, fmt.Errorf("unrecognized readyz success line %q", line)
 			}
+			checks = append(checks, ReadyCheck{Name: fields[0], OK: true})
 		case strings.HasPrefix(line, "[-]"):
-			rest := strings.TrimSpace(line[3:])
-			parts := strings.SplitN(rest, " ", 2)
-			detail := ""
-			if len(parts) > 1 {
-				detail = parts[1]
+			fields := strings.Fields(strings.TrimSpace(line[3:]))
+			if len(fields) < 2 || fields[1] != "failed" {
+				return nil, fmt.Errorf("unrecognized readyz failure line %q", line)
 			}
-			checks = append(checks, ReadyCheck{Name: parts[0], OK: false, Detail: detail})
+			detail := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(line[3:]), fields[0]+" failed"))
+			checks = append(checks, ReadyCheck{Name: fields[0], OK: false, Detail: detail})
+		default:
+			return nil, fmt.Errorf("unrecognized readyz output line %q", line)
 		}
 	}
 	if len(checks) == 0 {
-		checks = append(checks, ReadyCheck{Name: "readyz", OK: true})
+		return nil, fmt.Errorf("readyz output contained no recognized checks")
+	}
+	if passed == failed {
+		return nil, fmt.Errorf("readyz output must contain exactly one recognized summary (passed or failed)")
+	}
+	if passed {
+		for _, check := range checks {
+			if !check.OK {
+				return nil, fmt.Errorf("readyz summary says passed but check %q failed", check.Name)
+			}
+		}
+	}
+	if failed {
+		hasFailure := false
+		for _, check := range checks {
+			if !check.OK {
+				hasFailure = true
+				break
+			}
+		}
+		if !hasFailure {
+			return nil, fmt.Errorf("readyz summary says failed but no failed check was reported")
+		}
 	}
 	return checks, nil
 }
