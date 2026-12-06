@@ -250,6 +250,16 @@ func (o *Orchestrator) runNode(ctx context.Context, node config.Node, steps []St
 			return &NeedsAttentionError{Message: msg}
 		}
 
+		// A previous SSH timeout/disconnect means the remote process may still
+		// be active. Even if the latest read does not yet show completion, do
+		// not issue the same destructive command a second time.
+		if prev := nctx.State.Steps[step.ID]; prev != nil &&
+			(prev.Status == state.StepFailed || prev.Status == state.StepInterrupted) &&
+			strings.HasPrefix(strings.ToLower(strings.TrimSpace(prev.Error)), executor.RemoteExecutionUncertainPrefix) {
+			msg := fmt.Sprintf("%s on %s previously ended with an uncertain remote outcome; inspect the node and process state before retrying (current observation: %s)", step.ID, node.Name, evidence)
+			return &NeedsAttentionError{Message: msg}
+		}
+
 		// NotSatisfied: if a previous run recorded success, invalidate this and
 		// all later steps before re-running.
 		if prev := nctx.State.Steps[step.ID]; prev != nil && prev.Status == state.StepSucceeded {
@@ -266,6 +276,12 @@ func (o *Orchestrator) runNode(ctx context.Context, node config.Node, steps []St
 		log.Info("step starting", "step", step.ID, "evidence", evidence)
 		err := step.Execute(nctx)
 		if err != nil {
+			var uncertain *executor.RemoteExecutionUncertainError
+			if errors.As(err, &uncertain) {
+				msg := uncertain.Error()
+				_ = o.Mgr.FailStep(node.Name, step.ID, msg)
+				return &NeedsAttentionError{Message: fmt.Sprintf("%s on %s: %s; inspect the remote process and node state before resuming", step.ID, node.Name, msg)}
+			}
 			if ctx.Err() != nil {
 				_ = o.Mgr.InterruptStep(node.Name, step.ID, err.Error())
 				return ctx.Err()
