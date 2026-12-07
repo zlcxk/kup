@@ -3,10 +3,10 @@ package repository
 import (
 	"context"
 	"io"
-	"errors"
 	"log/slog"
 	"strings"
 	"testing"
+	"time"
 
 	"k8s-upgrade/internal/executor"
 	"k8s-upgrade/internal/fake"
