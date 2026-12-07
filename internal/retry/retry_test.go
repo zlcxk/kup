@@ -1,0 +1,90 @@
+package retry
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestDoRetriesTransientThenSucceeds(t *testing.T) {
+	calls := 0
+	var events []Event
+	out, err := Do(context.Background(), Policy{
+		MaxAttempts: 3, InitialDelay: time.Millisecond, MaxDelay: time.Millisecond,
+	}, "test read", func(context.Context) error {
+		calls++
+		if calls < 3 {
+			return errors.New("TLS handshake timeout")
+		}
+		return nil
+	}, IsTransientObservation, func(e Event) { events = append(events, e) })
+	if err != nil {
+		t.Fatalf("Do returned error: %v", err)
+	}
+	if calls != 3 || out.Attempts != 3 || len(events) != 2 {
+		t.Fatalf("calls=%d outcome=%+v events=%d", calls, out, len(events))
+	}
+}
+
+func TestDoDoesNotRetryPermanentErrors(t *testing.T) {
+	calls := 0
+	want := errors.New("forbidden")
+	out, err := Do(context.Background(), Policy{MaxAttempts: 5}, "test read",
+		func(context.Context) error { calls++; return want }, IsTransientObservation, nil)
+	if !errors.Is(err, want) || calls != 1 || out.Attempts != 1 {
+		t.Fatalf("calls=%d outcome=%+v err=%v", calls, out, err)
+	}
+}
+
+func TestDoStopsOnParentCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	calls := 0
+	_, err := Do(ctx, Policy{
+		MaxAttempts: 5, InitialDelay: time.Second, MaxDelay: time.Second,
+	}, "test read", func(context.Context) error {
+		calls++
+		cancel()
+		return errors.New("connection reset by peer")
+	}, IsTransientObservation, nil)
+	if !errors.Is(err, context.Canceled) || calls != 1 {
+		t.Fatalf("calls=%d err=%v", calls, err)
+	}
+}
+
+func TestDoReturnsExhaustedError(t *testing.T) {
+	want := errors.New("TLS handshake timeout")
+	out, err := Do(context.Background(), Policy{
+		MaxAttempts: 2, InitialDelay: time.Millisecond, MaxDelay: time.Millisecond,
+	}, "test read", func(context.Context) error { return want }, IsTransientObservation, nil)
+	var exhausted *ExhaustedError
+	if !errors.As(err, &exhausted) || exhausted.Attempts != 2 || out.Attempts != 2 {
+		t.Fatalf("outcome=%+v err=%v", out, err)
+	}
+	if !strings.Contains(err.Error(), "after 2 attempt") {
+		t.Fatalf("retry count missing from error: %v", err)
+	}
+}
+
+func TestTransientClassifier(t *testing.T) {
+	cases := []struct {
+		message string
+		want    bool
+	}{
+		{"kubectl get failed: TLS handshake timeout", true},
+		{"connection reset by peer", true},
+		{"the server is currently unable to handle the request", true},
+		{"Error from server (Forbidden): nodes is forbidden", false},
+		{"Error from server (NotFound): node not found", false},
+		{"parse nodes: invalid character 'x'", false},
+		{"SSH host key verification failed", false},
+	}
+	for _, tt := range cases {
+		t.Run(tt.message, func(t *testing.T) {
+			if got := IsTransientObservation(errors.New(tt.message)); got != tt.want {
+				t.Fatalf("IsTransientObservation() = %t, want %t", got, tt.want)
+			}
+		})
+	}
+}
