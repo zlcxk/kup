@@ -56,6 +56,9 @@ func packagesVerifiedStep() Step {
 	return Step{
 		ID: state.StepPackagesVerified,
 		Verify: func(c *NodeContext) (state.Verdict, string) {
+			if err := c.captureOriginalPackageHolds(); err != nil {
+				return verifiable(state.Unknown, "cannot establish original package hold state: "+err.Error())
+			}
 			resolved, err := c.resolvePackages()
 			if err != nil {
 				var unavailable *repository.VersionUnavailableError
@@ -104,13 +107,13 @@ func kubeadmInstalledStep() Step {
 				return verifiable(state.Unknown, "cannot query kubeadm package version: "+err.Error())
 			}
 			want := c.Packages["kubeadm"]
-			if got == want {
-				return verifiable(state.Satisfied, got)
+			if got != want {
+				return verifiable(state.NotSatisfied, fmt.Sprintf("kubeadm installed=%q target=%q", got, want))
 			}
-			return verifiable(state.NotSatisfied, fmt.Sprintf("kubeadm installed=%q target=%q", got, want))
+			return verifyPackageHolds(c, []string{"kubeadm"})
 		},
 		Execute: func(c *NodeContext) error {
-			return c.Repo.Install(c.Ctx, map[string]string{"kubeadm": c.Packages["kubeadm"]}, repository.HoldMode(c.Cfg.Exec.HoldMode))
+			return c.Repo.Install(c.Ctx, map[string]string{"kubeadm": c.Packages["kubeadm"]}, repository.HoldMode(c.Cfg.Exec.HoldMode), c.State.PackageHolds)
 		},
 	}
 }
@@ -229,12 +232,42 @@ func kubeletInstalledStep() Step {
 					return verifiable(state.NotSatisfied, fmt.Sprintf("%s installed=%q target=%q", pkg, got, c.Packages[pkg]))
 				}
 			}
-			return verifiable(state.Satisfied, formatPackages(c.packageMap()))
+			return verifyPackageHolds(c, c.managedPackages())
 		},
 		Execute: func(c *NodeContext) error {
-			return c.Repo.Install(c.Ctx, c.packageMap(), repository.HoldMode(c.Cfg.Exec.HoldMode))
+			return c.Repo.Install(c.Ctx, c.packageMap(), repository.HoldMode(c.Cfg.Exec.HoldMode), c.State.PackageHolds)
 		},
 	}
+}
+
+func verifyPackageHolds(c *NodeContext, packages []string) (state.Verdict, string) {
+	actual, err := c.Repo.HoldState(c.Ctx, packages)
+	if err != nil {
+		return verifiable(state.Unknown, "cannot verify package hold state: "+err.Error())
+	}
+	var mismatches []string
+	for _, pkg := range packages {
+		var expected bool
+		switch repository.HoldMode(c.Cfg.Exec.HoldMode) {
+		case repository.HoldEnforce:
+			expected = true
+		case repository.HoldRestore:
+			var ok bool
+			expected, ok = c.State.PackageHolds[pkg]
+			if !ok {
+				return verifiable(state.Unknown, "original hold state for "+pkg+" was not recorded")
+			}
+		default:
+			return verifiable(state.Unknown, "unsupported package hold mode "+string(c.Cfg.Exec.HoldMode))
+		}
+		if actual[pkg] != expected {
+			mismatches = append(mismatches, fmt.Sprintf("%s held=%t expected=%t", pkg, actual[pkg], expected))
+		}
+	}
+	if len(mismatches) > 0 {
+		return verifiable(state.NotSatisfied, "package hold policy is not satisfied: "+strings.Join(mismatches, ", "))
+	}
+	return verifiable(state.Satisfied, "package hold policy satisfied")
 }
 
 func kubeletRestartedStep() Step {
