@@ -219,6 +219,10 @@ type podFileCopier interface {
 	CopyFromPod(ctx context.Context, namespace, pod, container, source, destination string) error
 }
 
+type podCommandRunner interface {
+	ExecInPodWithTimeout(ctx context.Context, namespace, pod string, argv []string, timeout time.Duration) (*executor.Result, error)
+}
+
 // Snapshot takes a snapshot using the etcdctl/etcdutl binaries in an existing
 // etcd static Pod, verifies it there, and copies it to the kup operator host.
 // No helper Pod is created and no snapshot is stored in the node's host backup
@@ -280,7 +284,11 @@ func (s *Stacked) Snapshot(ctx context.Context, destDir, stage string) (*Snapsho
 		"--key=" + etcdCertDir + "/healthcheck-client.key",
 	}
 	saveArgs := append(append([]string{}, etcdctl...), "snapshot", "save", remotePath)
-	if _, err := s.cluster.ExecInPod(ctx, etcdSnapshotPodNS, pod, saveArgs); err != nil {
+	runner, ok := s.cluster.(podCommandRunner)
+	if !ok {
+		return nil, fmt.Errorf("cluster client does not support configurable Pod exec timeouts required for etcd snapshot")
+	}
+	if _, err := runner.ExecInPodWithTimeout(ctx, etcdSnapshotPodNS, pod, saveArgs, s.timeout); err != nil {
 		return nil, fmt.Errorf("create etcd snapshot on %s: %w", node, err)
 	}
 
