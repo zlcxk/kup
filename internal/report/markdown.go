@@ -41,7 +41,7 @@ func RenderMarkdown(r *Report) string {
 	}
 
 	if hasStepTimeline(r.ControlPlane, r.Workers) {
-		fmt.Fprintf(&b, "\\n## Step Timeline\\n\\n")
+		fmt.Fprintf(&b, "\n## Step Timeline\n\n")
 		renderNodeSteps(&b, r.ControlPlane)
 		renderNodeSteps(&b, r.Workers)
 	}
@@ -92,9 +92,9 @@ func renderNodeSteps(b *strings.Builder, nodes []NodeReport) {
 		if len(node.Steps) == 0 {
 			continue
 		}
-		fmt.Fprintf(b, "### %s (%s)\\n\\n", mdEscape(node.Name), mdEscape(node.Role))
-		fmt.Fprintf(b, "| Step | Status | Started | Ended | Evidence / Error | Reconciliation |\\n")
-		fmt.Fprintf(b, "|---|---|---|---|---|---|\\n")
+		fmt.Fprintf(b, "### %s (%s)\n\n", mdEscape(node.Name), mdEscape(node.Role))
+		fmt.Fprintf(b, "| Step | Status | Started | Ended | Evidence / Error | Reconciliation |\n")
+		fmt.Fprintf(b, "|---|---|---|---|---|---|\n")
 		for _, step := range node.Steps {
 			started := formatTime(step.StartedAt)
 			ended := formatTime(step.EndedAt)
@@ -112,7 +112,7 @@ func renderNodeSteps(b *strings.Builder, nodes []NodeReport) {
 					reconciliation += " — " + step.ReconciliationNote
 				}
 			}
-			fmt.Fprintf(b, "| %s | %s | %s | %s | %s | %s |\\n",
+			fmt.Fprintf(b, "| %s | %s | %s | %s | %s | %s |\n",
 				mdEscape(step.ID), mdEscape(step.Status), mdEscape(started), mdEscape(ended),
 				mdEscape(truncate(evidence, 180)), mdEscape(truncate(reconciliation, 160)))
 		}
