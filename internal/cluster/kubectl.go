@@ -534,20 +534,27 @@ func parsePods(data []byte) ([]Pod, error) {
 	if err := json.Unmarshal(data, &envelope); err != nil {
 		return nil, fmt.Errorf("parse pods: %w", err)
 	}
-	if envelope.Kind == "PodList" || envelope.Items != nil {
+
+	switch envelope.Kind {
+	case "PodList":
 		out := make([]Pod, 0, len(envelope.Items))
-		for _, e := range envelope.Items {
-			out = append(out, parsePodEntry(e))
+		for i, entry := range envelope.Items {
+			if strings.TrimSpace(entry.Metadata.Name) == "" {
+				return nil, fmt.Errorf("parse pods: items[%d] has no metadata.name", i)
+			}
+			out = append(out, parsePodEntry(entry))
 		}
 		return out, nil
+	case "Pod":
+		var single podEntry
+		if err := json.Unmarshal(data, &single); err != nil {
+			return nil, fmt.Errorf("parse pod: %w", err)
+		}
+		if strings.TrimSpace(single.Metadata.Name) == "" {
+			return nil, fmt.Errorf("parse pod: response has no metadata.name")
+		}
+		return []Pod{parsePodEntry(single)}, nil
+	default:
+		return nil, fmt.Errorf("parse pods: response kind %q is neither Pod nor PodList", envelope.Kind)
 	}
-
-	var single podEntry
-	if err := json.Unmarshal(data, &single); err != nil {
-		return nil, fmt.Errorf("parse pod: %w", err)
-	}
-	if single.Metadata.Name == "" {
-		return nil, fmt.Errorf("parse pod: response is neither a Pod nor a PodList")
-	}
-	return []Pod{parsePodEntry(single)}, nil
 }
