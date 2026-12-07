@@ -13,6 +13,7 @@ import (
 	"k8s-upgrade/internal/config"
 	"k8s-upgrade/internal/executor"
 	"k8s-upgrade/internal/repository"
+	"k8s-upgrade/internal/retry"
 	"k8s-upgrade/internal/state"
 	"k8s-upgrade/internal/version"
 )
@@ -80,6 +81,10 @@ func (c *NodeContext) updateNode(fn func(*state.NodeState)) error {
 }
 
 func (c *NodeContext) run(op executor.Op, path string, args []string, timeout time.Duration, killRemote bool, meta map[string]string) (*executor.Result, error) {
+	return c.runContext(c.Ctx, op, path, args, timeout, killRemote, meta)
+}
+
+func (c *NodeContext) runContext(ctx context.Context, op executor.Op, path string, args []string, timeout time.Duration, killRemote bool, meta map[string]string) (*executor.Result, error) {
 	cmd := executor.Command{
 		Op:         op,
 		Path:       path,
@@ -93,7 +98,7 @@ func (c *NodeContext) run(op executor.Op, path string, args []string, timeout ti
 	if limit <= 0 || limit > 64*1024 {
 		limit = 2000
 	}
-	res, err := c.Exec.Run(c.Ctx, cmd)
+	res, err := c.Exec.Run(ctx, cmd)
 	if res != nil {
 		c.Log.Debug("command",
 			"op", string(op),
@@ -132,13 +137,46 @@ func tail(s string, n int) string {
 func (c *NodeContext) isFirstControlPlane() bool { return c.Node.IsFirstControlPlane() }
 
 func (c *NodeContext) serviceActive() (bool, error) {
-	res, err := c.run(executor.OpSystemctl, "systemctl", []string{"is-active", "kubelet"}, 30*time.Second, true,
-		map[string]string{"service": "kubelet", "action": "is-active"})
+	command := "systemctl is-active kubelet"
+	var active bool
+	outcome, err := retry.Do(c.Ctx, retry.ObservationPolicy, command, func(ctx context.Context) error {
+		res, runErr := c.runContext(ctx, executor.OpSystemctl, "systemctl", []string{"is-active", "kubelet"}, 30*time.Second, true,
+			map[string]string{"service": "kubelet", "action": "is-active"})
+		if runErr != nil {
+			return runErr
+		}
+		if res == nil {
+			return fmt.Errorf("%s returned no command result", command)
+		}
+		state := strings.TrimSpace(res.Stdout)
+		switch res.ExitCode {
+		case 0:
+			if state != "active" {
+				return fmt.Errorf("%s exited 0 with unexpected state %q", command, state)
+			}
+			active = true
+			return nil
+		case 3:
+			// systemctl uses exit code 3 for a known unit that is not active.
+			active = false
+			return nil
+		default:
+			return fmt.Errorf("%s failed (exit %d): %s", command, res.ExitCode, strings.TrimSpace(res.Stderr))
+		}
+	}, retry.IsTransientObservation, func(event retry.Event) {
+		c.Log.Warn("transient read-only service observation failure; retrying",
+			"node", c.Node.Name, "command", command, "attempt", event.Attempt,
+			"next_attempt", event.Attempt+1, "delay", event.Delay, "error", event.Err)
+	})
 	if err != nil {
 		return false, err
 	}
-	// is-active exits non-zero when the unit is inactive; that is a valid answer.
-	return strings.TrimSpace(res.Stdout) == "active", nil
+	if outcome.Attempts > 1 {
+		c.Log.Info("read-only service observation recovered", "node", c.Node.Name,
+			"command", command, "attempts", outcome.Attempts,
+			"duration", outcome.Elapsed.Round(time.Millisecond))
+	}
+	return active, nil
 }
 
 // waitAPIServer waits until the node's kube-apiserver static pod runs the
@@ -149,7 +187,9 @@ func (c *NodeContext) waitAPIServer(timeout time.Duration) error {
 	deadline := time.Now().Add(timeout)
 	var last string
 	for {
-		image, err := c.Cluster.PodImage(c.Ctx, "kube-system", pod)
+		probeCtx, cancel := context.WithDeadline(c.Ctx, deadline)
+		image, err := c.Cluster.PodImage(probeCtx, "kube-system", pod)
+		cancel()
 		if err == nil {
 			tag := cluster.ImageTag(image)
 			last = tag
@@ -157,16 +197,16 @@ func (c *NodeContext) waitAPIServer(timeout time.Duration) error {
 				return nil
 			}
 		}
-		if time.Now().After(deadline) {
+		if !time.Now().Before(deadline) {
 			if last == "" {
-				return fmt.Errorf("timed out waiting for %s to report %s", pod, want)
+				return fmt.Errorf("timed out waiting for %s to report %s (last observation error: %v)", pod, want, err)
 			}
 			return fmt.Errorf("timed out waiting for %s: image tag is %q, expected %q", pod, last, want)
 		}
 		select {
 		case <-c.Ctx.Done():
 			return c.Ctx.Err()
-		case <-time.After(5 * time.Second):
+		case <-time.After(minDuration(5*time.Second, time.Until(deadline))):
 		}
 	}
 }
@@ -175,7 +215,9 @@ func (c *NodeContext) waitNodeReady(timeout time.Duration) (string, error) {
 	deadline := time.Now().Add(timeout)
 	var last string
 	for {
-		node, err := c.Cluster.Node(c.Ctx, c.Node.Name)
+		probeCtx, cancel := context.WithDeadline(c.Ctx, deadline)
+		node, err := c.Cluster.Node(probeCtx, c.Node.Name)
+		cancel()
 		if err == nil {
 			last = fmt.Sprintf("ready=%t kubelet=%s", node.Ready, node.KubeletVersion)
 			if node.Ready {
@@ -184,16 +226,28 @@ func (c *NodeContext) waitNodeReady(timeout time.Duration) (string, error) {
 					return last, nil
 				}
 			}
+		} else {
+			last = "observation error: " + err.Error()
 		}
-		if time.Now().After(deadline) {
+		if !time.Now().Before(deadline) {
 			return last, fmt.Errorf("node %s did not become Ready at %s within %s (%s)", c.Node.Name, c.Target, timeout, last)
 		}
 		select {
 		case <-c.Ctx.Done():
 			return last, c.Ctx.Err()
-		case <-time.After(5 * time.Second):
+		case <-time.After(minDuration(5*time.Second, time.Until(deadline))):
 		}
 	}
+}
+
+func minDuration(a, b time.Duration) time.Duration {
+	if a < b {
+		return a
+	}
+	if b < 0 {
+		return 0
+	}
+	return b
 }
 
 func (c *NodeContext) kubeadmUpgradeArgs() []string {
