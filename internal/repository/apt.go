@@ -266,12 +266,9 @@ apt-cache -o Dir::Etc::sourcelist="$tmp/sources.list" \
 			"isolated": "true",
 		},
 	}
-	res, err := m.exec.Run(ctx, cmd)
+	res, err := m.runReadOnly(ctx, cmd.Op, cmd.Timeout, cmd.Path, cmd.Args, cmd.Meta)
 	if err != nil {
-		return nil, err
-	}
-	if !res.OK() {
-		return nil, fmt.Errorf("isolated apt resolution failed on %s: %s", m.node, firstLines(res.Stderr))
+		return nil, fmt.Errorf("isolated apt resolution failed on %s: %w", m.node, err)
 	}
 	return ParsePolicy(res.Stdout), nil
 }
