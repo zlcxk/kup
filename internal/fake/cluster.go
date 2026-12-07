@@ -415,19 +415,6 @@ func (c *Cluster) WaitPodPhase(ctx context.Context, namespace, pod, phase string
 	return fmt.Errorf("pod %s/%s not found", namespace, pod)
 }
 
-// CopyFromPod simulates kubectl cp by writing the selected etcd node's snapshot.
-func (c *Cluster) CopyFromPod(ctx context.Context, namespace, pod, container, source, destination string) error {
-	if namespace != "kube-system" || container != "etcd" || !strings.HasPrefix(pod, "etcd-") {
-		return fmt.Errorf("fake: unsupported pod copy source %s/%s:%s", namespace, pod, source)
-	}
-	node := strings.TrimPrefix(pod, "etcd-")
-	host, ok := c.env.Hosts[node]
-	if !ok {
-		return fmt.Errorf("fake: etcd node %s not found", node)
-	}
-	return os.WriteFile(destination, host.snapshotBytes(), 0o600)
-}
-
 func (c *Cluster) ExecInPodWithTimeout(ctx context.Context, namespace, pod string, argv []string, timeout time.Duration) (*executor.Result, error) {
 	return c.ExecInPod(ctx, namespace, pod, argv)
 }
