@@ -12,11 +12,6 @@ import (
 	"k8s-upgrade/internal/executor"
 )
 
-type snapPod struct {
-	node string
-	path string
-}
-
 // Env is the shared simulated cluster.
 type Env struct {
 	Hosts         map[string]*Host
@@ -31,11 +26,9 @@ type Env struct {
 	KubeProxy     bool
 	FailDrain     bool
 	FailReadyZ    bool
-	FailSnapshot  bool
 	FailDNS       bool
 	PodsByNS      map[string][]cluster.Pod
 
-	snapshotPods map[string]snapPod
 	dnsPods      map[string]bool
 }
 
@@ -49,7 +42,6 @@ func NewEnv(hosts ...*Host) *Env {
 		CoreDNS:       true,
 		Gateway:       true,
 		PodsByNS:      map[string][]cluster.Pod{},
-		snapshotPods:  map[string]snapPod{},
 		dnsPods:       map[string]bool{},
 	}
 	for _, h := range hosts {
@@ -203,10 +195,6 @@ func (c *Cluster) Pod(ctx context.Context, namespace, name string) (*cluster.Pod
 			return &p, nil
 		}
 	}
-	if sp, ok := c.env.snapshotPods[name]; ok && namespace == "kube-system" {
-		_ = sp
-		return &cluster.Pod{Name: name, Namespace: namespace, Phase: "Succeeded", Ready: true}, nil
-	}
 	return nil, fmt.Errorf("pod %s/%s not found", namespace, name)
 }
 
@@ -222,12 +210,6 @@ func (c *Cluster) PodImage(ctx context.Context, namespace, pod string) (string, 
 }
 
 func (c *Cluster) PodLogs(ctx context.Context, namespace, pod, container string) (string, error) {
-	if _, ok := c.env.snapshotPods[pod]; ok {
-		if container == "save" {
-			return "Snapshot saved at " + c.env.snapshotPods[pod].path, nil
-		}
-		return `{"hash":123456,"revision":42,"totalKey":10,"totalSize":22}`, nil
-	}
 	if c.env.dnsPods[pod] {
 		return "Server:\t\t10.96.0.10\nAddress:\t10.96.0.10:53\n\nName:\tkubernetes.default.svc.cluster.local\nAddress: 10.96.0.1\n", nil
 	}
@@ -332,35 +314,10 @@ func (c *Cluster) Uncordon(ctx context.Context, node string) error {
 	return nil
 }
 
-var (
-	podNameRe = regexp.MustCompile(`name:\s*(k8s-upgrade-etcd-snap-[0-9]+)`)
-	nodeRe    = regexp.MustCompile(`nodeName:\s*(\S+)`)
-	pathRe    = regexp.MustCompile(`(/var/backups/k8s-upgrade/[A-Za-z0-9._-]+)`)
-	dnsRe     = regexp.MustCompile(`name:\s*(k8s-upgrade-dns-[0-9]+)`)
-)
+var dnsRe = regexp.MustCompile(`name:\s*(k8s-upgrade-dns-[0-9]+)`)
 
 func (c *Cluster) Apply(ctx context.Context, manifest []byte) error {
-	text := string(manifest)
-	if m := podNameRe.FindStringSubmatch(text); m != nil {
-		name := m[1]
-		node := ""
-		if nm := nodeRe.FindStringSubmatch(text); nm != nil {
-			node = nm[1]
-		}
-		path := ""
-		if pm := pathRe.FindStringSubmatch(text); pm != nil {
-			path = pm[1]
-		}
-		if node == "" || path == "" {
-			return fmt.Errorf("fake: cannot parse snapshot pod manifest (node=%q path=%q name=%q)", node, path, name)
-		}
-		c.env.snapshotPods[name] = snapPod{node: node, path: path}
-		if h, ok := c.env.Hosts[node]; ok {
-			h.Files[path] = string(h.snapshotBytes())
-		}
-		return nil
-	}
-	if m := dnsRe.FindStringSubmatch(text); m != nil {
+	if m := dnsRe.FindStringSubmatch(string(manifest)); m != nil {
 		c.env.dnsPods[m[1]] = true
 		return nil
 	}
@@ -368,18 +325,11 @@ func (c *Cluster) Apply(ctx context.Context, manifest []byte) error {
 }
 
 func (c *Cluster) DeletePod(ctx context.Context, namespace, pod string) error {
-	delete(c.env.snapshotPods, pod)
 	delete(c.env.dnsPods, pod)
 	return nil
 }
 
 func (c *Cluster) WaitPodPhase(ctx context.Context, namespace, pod, phase string, timeout time.Duration) error {
-	if _, ok := c.env.snapshotPods[pod]; ok {
-		if c.env.FailSnapshot {
-			return fmt.Errorf("snapshot container exited with code 1")
-		}
-		return nil
-	}
 	if c.env.dnsPods[pod] {
 		if c.env.FailDNS {
 			return fmt.Errorf("dns probe failed")
@@ -396,8 +346,6 @@ func (c *Cluster) ExecInPod(ctx context.Context, namespace, pod string, argv []s
 		return &executor.Result{Op: executor.OpEtcdctl, Stdout: c.etcdStatusJSON(), ExitCode: 0}, nil
 	case strings.Contains(joined, "member list"):
 		return &executor.Result{Op: executor.OpEtcdctl, Stdout: c.etcdMemberJSON(), ExitCode: 0}, nil
-	case strings.Contains(joined, "snapshot status"):
-		return &executor.Result{Op: executor.OpEtcdctl, Stdout: "Hash: 1234567890abcdef\nRevision: 42\nTotal Keys: 10\nTotal Size: 22 B\n", ExitCode: 0}, nil
 	case strings.Contains(joined, "snapshot save"), strings.Contains(joined, "tar --version"), strings.Contains(joined, "etcdctl version"), strings.Contains(joined, "rm -f"):
 		return &executor.Result{Op: executor.OpEtcdctl, Stdout: "ok\n", ExitCode: 0}, nil
 	case strings.Contains(joined, "cilium-dbg"):
