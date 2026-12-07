@@ -165,8 +165,12 @@ func TestManagerReconcileRejectsOrdinaryFailure(t *testing.T) {
 	if err := mgr.FailStep("cp-1", StepKubeletInstalled, "APT returned exit 100"); err != nil {
 		t.Fatal(err)
 	}
+	before := mgr.Stage().UpdatedAt
 	if err := mgr.ReconcileStep("cp-1", StepKubeletInstalled, "checked"); err == nil {
 		t.Fatal("ordinary failure must not be bypassed by reconcile")
+	}
+	if !mgr.Stage().UpdatedAt.Equal(before) {
+		t.Fatal("rejected reconciliation must not mutate in-memory stage state")
 	}
 }
 
