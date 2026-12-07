@@ -239,6 +239,32 @@ func (c *Cluster) GetJSON(ctx context.Context, resource string, extra ...string)
 	switch {
 	case resource == "pods" && contains(extra, "-A"):
 		return c.allPodsJSON()
+	case resource == "pod":
+		podName := ""
+		for _, arg := range extra {
+			if strings.HasPrefix(arg, "etcd-") {
+				podName = arg
+				break
+			}
+		}
+		if podName == "" {
+			return nil, fmt.Errorf("fake: expected etcd Pod name")
+		}
+		nodeName := strings.TrimPrefix(podName, "etcd-")
+		if _, ok := c.env.Hosts[nodeName]; !ok {
+			return nil, fmt.Errorf("fake: etcd node %s not found", nodeName)
+		}
+		return json.Marshal(map[string]any{
+			"spec": map[string]any{
+				"containers": []any{map[string]any{
+					"name": "etcd",
+					"command": []string{"/usr/local/bin/etcd"},
+					"args": []string{"--data-dir=/var/lib/etcd"},
+					"volumeMounts": []any{map[string]any{"name": "etcd-data", "mountPath": "/var/lib/etcd"}},
+				}},
+				"volumes": []any{map[string]any{"name": "etcd-data", "hostPath": map[string]any{"path": "/var/lib/etcd", "type": "Directory"}}},
+			},
+		})
 	case strings.HasPrefix(resource, "ciliumnodes"):
 		if !c.env.Cilium {
 			return nil, fmt.Errorf("the server could not find the requested resource")
@@ -409,6 +435,14 @@ func (c *Cluster) ExecInPodWithTimeout(ctx context.Context, namespace, pod strin
 func (c *Cluster) ExecInPod(ctx context.Context, namespace, pod string, argv []string) (*executor.Result, error) {
 	joined := strings.Join(argv, " ")
 	switch {
+	case strings.Contains(joined, "snapshot save"):
+		node := strings.TrimPrefix(pod, "etcd-")
+		host, ok := c.env.Hosts[node]
+		if !ok || len(argv) == 0 {
+			return nil, fmt.Errorf("fake: etcd snapshot target unavailable")
+		}
+		host.Files[argv[len(argv)-1]] = string(host.snapshotBytes())
+		return &executor.Result{Op: executor.OpEtcdctl, Stdout: "Snapshot saved", ExitCode: 0}, nil
 	case strings.Contains(joined, "endpoint status"):
 		return &executor.Result{Op: executor.OpEtcdctl, Stdout: c.etcdStatusJSON(), ExitCode: 0}, nil
 	case strings.Contains(joined, "member list"):
