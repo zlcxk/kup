@@ -250,6 +250,17 @@ var (
 // The node-local file is transferred to kup's backup directory and removed
 // from the node only after the local copy has passed SHA256/size verification.
 func (s *Stacked) Snapshot(ctx context.Context, destDir, stage string) (*Snapshot, error) {
+	switch s.method {
+	case "", "auto", "host-etcdctl":
+		// Auto now selects the host-installed etcdctl path. No helper Pod
+		// fallback is attempted because it adds a second execution strategy
+		// and depends on utilities that are absent from minimal etcd images.
+	case "helper-pod":
+		return nil, fmt.Errorf("ETCD_SNAPSHOT_METHOD=helper-pod is no longer supported; use auto or host-etcdctl")
+	default:
+		return nil, fmt.Errorf("unsupported ETCD_SNAPSHOT_METHOD %q; supported values are auto and host-etcdctl", s.method)
+	}
+
 	health, err := s.Health(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("check etcd health before snapshot: %w", err)
