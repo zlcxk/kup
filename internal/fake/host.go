@@ -50,6 +50,9 @@ type Host struct {
 	EtcdutlAvailable  bool
 
 	FailOps map[executor.Op]string
+	// FailActions injects failures for a specific command action, such as
+	// systemctl restart, without breaking read-only status probes.
+	FailActions map[string]string
 
 	// CallLog records every command, useful for ordering assertions.
 	CallLog []executor.Command
@@ -81,6 +84,7 @@ func NewHost(name, address, role, baseVersion string) *Host {
 		ServiceActive:         true,
 		NodeReady:             true,
 		FailOps:               map[executor.Op]string{},
+		FailActions:           map[string]string{},
 		EtcdctlVersion:        "3.5.16",
 		EtcdutlAvailable:      true,
 	}
