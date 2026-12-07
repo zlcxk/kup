@@ -153,10 +153,15 @@ func (e *Executor) Run(ctx context.Context, cmd executor.Command) (*executor.Res
 		path := cmd.Meta["path"]
 		content := []byte(e.Host.Files[path])
 		if content == nil || len(content) == 0 {
-			content = e.Host.snapshotBytes()
-			e.Host.Files[path] = string(content)
+			return result(cmd, "", 1, "snapshot file does not exist"), nil
 		}
 		return result(cmd, fmt.Sprintf("%s  %s\n%d\n", sumFor(content), path, len(content)), 0, ""), nil
+
+	case executor.OpGeneric:
+		if cmd.Path == "/bin/rm" && len(cmd.Args) >= 3 {
+			delete(e.Host.Files, cmd.Args[len(cmd.Args)-1])
+		}
+		return result(cmd, "", 0, ""), nil
 
 	default:
 		return result(cmd, "", 0, ""), nil
