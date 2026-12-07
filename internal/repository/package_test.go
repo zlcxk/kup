@@ -2,13 +2,13 @@ package repository
 
 import (
 	"context"
+	"errors"
 	"io"
-	"reflect"
 	"log/slog"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
-	"errors"
 
 	"k8s-upgrade/internal/executor"
 	"k8s-upgrade/internal/fake"
