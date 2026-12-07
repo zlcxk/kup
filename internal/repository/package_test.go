@@ -7,10 +7,12 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"errors"
 
 	"k8s-upgrade/internal/executor"
 	"k8s-upgrade/internal/fake"
 	"k8s-upgrade/internal/retry"
+	"k8s-upgrade/internal/version"
 )
 
 func testManager(host *fake.Host) (*Manager, *fake.Executor) {
@@ -148,6 +150,93 @@ func TestReadOnlyPackageVersionRetriesTransientFailure(t *testing.T) {
 	}
 	if got != "1.33.13-1.1" || wrapped.calls != 2 {
 		t.Fatalf("version=%q query attempts=%d", got, wrapped.calls)
+	}
+}
+
+func TestResolveIsolatedRetriesTransientFailure(t *testing.T) {
+	host := fake.NewHost("cp-1", "10.0.0.1", "first-control-plane", "1.33.13")
+	fake.AvailableTargets(host, "1.34.13")
+	base := &fake.Executor{Host: host}
+	wrapped := &transientOnceExecutor{Executor: base, op: executor.OpAptResolve}
+	manager := New(wrapped, host.Name, Options{LockTimeoutSeconds: 30}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	manager.retryPolicy = retry.Policy{MaxAttempts: 3, InitialDelay: time.Millisecond, MaxDelay: time.Millisecond}
+
+	policies, err := manager.ResolveIsolated(context.Background(), version.MustParse("1.34.13"), []string{"kubeadm", "kubelet"})
+	if err != nil {
+		t.Fatalf("ResolveIsolated: %v", err)
+	}
+	if wrapped.calls != 2 {
+		t.Fatalf("isolated APT resolution attempts=%d, want 2", wrapped.calls)
+	}
+	if policies["kubeadm"].Candidate != "1.34.13-1.1" {
+		t.Fatalf("unexpected kubeadm candidate: %+v", policies["kubeadm"])
+	}
+}
+
+func TestInstallRestoresOriginalHoldsWhenAPTInstallFails(t *testing.T) {
+	host := fake.NewHost("cp-1", "10.0.0.1", "first-control-plane", "1.33.13")
+	host.FailOps[executor.OpAptInstall] = "E: simulated apt installation failure"
+	manager, _ := testManager(host)
+	original := map[string]bool{"kubeadm": true, "kubelet": false}
+	err := manager.Install(context.Background(), map[string]string{
+		"kubeadm": "1.34.13-1.1", "kubelet": "1.34.13-1.1",
+	}, HoldRestore, original)
+	if err == nil || !strings.Contains(err.Error(), "simulated apt installation failure") {
+		t.Fatalf("expected apt install failure, got %v", err)
+	}
+	if host.Holds["kubeadm"] != true || host.Holds["kubelet"] != false {
+		t.Fatalf("original holds were not restored after definitive apt failure: %#v", host.Holds)
+	}
+	if host.Installed["kubeadm"] != "1.33.13-1.1" || host.Installed["kubelet"] != "1.33.13-1.1" {
+		t.Fatalf("fake install should not have changed package versions: %#v", host.Installed)
+	}
+}
+
+type uncertainAfterRunExecutor struct {
+	executor.Executor
+	op    executor.Op
+	calls int
+}
+
+func (e *uncertainAfterRunExecutor) Run(ctx context.Context, cmd executor.Command) (*executor.Result, error) {
+	res, err := e.Executor.Run(ctx, cmd)
+	if cmd.Op == e.op {
+		e.calls++
+		if e.calls == 1 && err == nil {
+			return res, &executor.RemoteExecutionUncertainError{Cause: errors.New("simulated SSH response loss")}
+		}
+	}
+	return res, err
+}
+
+func TestInstallDoesNotRestoreHoldsAfterUncertainAPTOutcome(t *testing.T) {
+	host := fake.NewHost("cp-1", "10.0.0.1", "first-control-plane", "1.33.13")
+	base := &fake.Executor{Host: host}
+	wrapped := &uncertainAfterRunExecutor{Executor: base, op: executor.OpAptInstall}
+	manager := New(wrapped, host.Name, Options{LockTimeoutSeconds: 30}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	original := map[string]bool{"kubeadm": true, "kubelet": false}
+
+	err := manager.Install(context.Background(), map[string]string{
+		"kubeadm": "1.34.13-1.1", "kubelet": "1.34.13-1.1",
+	}, HoldRestore, original)
+	if err == nil || !strings.Contains(err.Error(), "outcome is uncertain") {
+		t.Fatalf("expected uncertain apt outcome, got %v", err)
+	}
+	if wrapped.calls != 1 {
+		t.Fatalf("apt install calls=%d, want 1", wrapped.calls)
+	}
+	if host.Holds["kubeadm"] || host.Holds["kubelet"] {
+		t.Fatalf("kup must not issue hold commands after uncertain install; holds=%#v", host.Holds)
+	}
+	var installSeen bool
+	for _, call := range host.CallLog {
+		if call.Op == executor.OpAptInstall {
+			installSeen = true
+			continue
+		}
+		if installSeen && call.Op == executor.OpAptMark {
+			t.Fatalf("apt-mark ran after uncertain apt install: %+v", call)
+		}
 	}
 }
 
