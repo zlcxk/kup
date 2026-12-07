@@ -45,6 +45,7 @@ type Host struct {
 
 	EtcdMember        bool
 	EtcdHealthy       bool
+	FailEtcdSnapshot  bool
 	EtcdctlVersion    string
 	EtcdutlAvailable  bool
 
