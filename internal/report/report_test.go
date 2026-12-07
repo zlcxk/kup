@@ -63,10 +63,21 @@ func TestBuildAndRender(t *testing.T) {
 	if r.Backup == nil || !r.Backup.Verified {
 		t.Fatal("backup missing")
 	}
-	if len(r.ControlPlane[0].Steps) == 0 || r.ControlPlane[0].Steps[0].ReconciledAt == nil {
+	var reconciled, failed *StepReport
+	for i := range r.ControlPlane[0].Steps {
+		if r.ControlPlane[0].Steps[i].ID == string(state.StepKubeadmInstalled) {
+			reconciled = &r.ControlPlane[0].Steps[i]
+		}
+	}
+	for i := range r.Workers[0].Steps {
+		if r.Workers[0].Steps[i].ID == string(state.StepKubeletRestarted) {
+			failed = &r.Workers[0].Steps[i]
+		}
+	}
+	if reconciled == nil || reconciled.ReconciledAt == nil || reconciled.ReconciliationNote == "" {
 		t.Fatalf("step reconciliation metadata missing from report: %+v", r.ControlPlane[0].Steps)
 	}
-	if len(r.Workers[0].Steps) == 0 || r.Workers[0].Steps[0].Error == "" {
+	if failed == nil || failed.Error == "" {
 		t.Fatalf("step error evidence missing from report: %+v", r.Workers[0].Steps)
 	}
 	if !strings.Contains(md, "verified remote apt process exited") ||
