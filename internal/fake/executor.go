@@ -27,6 +27,15 @@ func (e *Executor) Run(ctx context.Context, cmd executor.Command) (*executor.Res
 	if msg, ok := e.Host.FailOps[cmd.Op]; ok {
 		return result(cmd, "", 1, msg), nil
 	}
+	if cmd.Op == executor.OpSystemctl {
+		action := cmd.Meta["action"]
+		if action == "" && len(cmd.Args) > 0 {
+			action = cmd.Args[0]
+		}
+		if msg, ok := e.Host.FailActions[action]; ok {
+			return result(cmd, "", 1, msg), nil
+		}
+	}
 
 	switch cmd.Op {
 	case executor.OpProbe:
