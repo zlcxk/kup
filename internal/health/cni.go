@@ -42,36 +42,19 @@ func (e *Engine) CNIChecks(ctx context.Context) []Result {
 	}
 
 	hasCilium, hasCalico := detectCNI(pods)
-	if !hasCilium && !hasCalico {
+	switch {
+	case hasCilium && hasCalico:
+		return []Result{{ID: "cni/provider", Title: "CNI provider detection", Status: MANUAL,
+			Severity: SeverityBlocking,
+			Detail: "both Cilium and Calico agent pods were detected; verify the active CNI and remove stale or unintended agents before upgrading"}}
+	case hasCilium:
+		return e.ciliumChecks(ctx, pods)
+	case hasCalico:
+		return e.calicoChecks(ctx, pods)
+	default:
 		return []Result{{ID: "cni/provider", Title: "CNI provider detection", Status: MANUAL,
 			Severity: SeverityBlocking, Detail: "no supported CNI agent pods found; identify the installed CNI and verify its health manually"}}
 	}
-
-	var out []Result
-	switch {
-	case hasCilium && hasCalico:
-		out = append(out, Result{ID: "cni/provider", Title: "CNI provider", Status: PASS,
-			Detail: "Cilium and Calico agent pods detected; checking both"})
-	case hasCilium:
-		out = append(out, Result{ID: "cni/provider", Title: "CNI provider", Status: PASS, Detail: "Cilium detected"})
-	case hasCalico:
-		out = append(out, Result{ID: "cni/provider", Title: "CNI provider", Status: PASS, Detail: "Calico detected"})
-	}
-
-	if hasCilium {
-		out = append(out, e.ciliumChecks(ctx, pods)...)
-	} else {
-		out = append(out, Result{ID: "cilium/agent", Title: "Cilium agents", Status: SKIPPED,
-			Severity: SeverityInfo, Detail: "Cilium is not installed; detected CNI is checked separately"})
-	}
-
-	if hasCalico {
-		out = append(out, e.calicoChecks(ctx, pods)...)
-	} else {
-		out = append(out, Result{ID: "calico/agent", Title: "Calico agents", Status: SKIPPED,
-			Severity: SeverityInfo, Detail: "Calico is not installed"})
-	}
-	return out
 }
 
 // CiliumChecks remains available for callers that explicitly request Cilium
