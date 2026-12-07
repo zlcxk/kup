@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"k8s-upgrade/internal/executor"
+	"k8s-upgrade/internal/retry"
 )
 
 // Kubectl implements Client using the local kubectl binary.
@@ -69,6 +70,45 @@ func (k *Kubectl) run(ctx context.Context, timeout, requestTimeout time.Duration
 	return res, nil
 }
 
+
+ // runReadOnly retries only explicitly read-only kubectl observations. Mutating
+ // commands continue to use run() and are never automatically replayed.
+func (k *Kubectl) runReadOnly(ctx context.Context, timeout, requestTimeout time.Duration, op executor.Op, args ...string) (*executor.Result, error) {
+	command := "kubectl " + strings.Join(args, " ")
+	var result *executor.Result
+	outcome, err := retry.Do(
+		ctx,
+		retry.ObservationPolicy,
+		command,
+		func(attemptCtx context.Context) error {
+			var runErr error
+			result, runErr = k.run(attemptCtx, timeout, requestTimeout, op, args...)
+			return runErr
+		},
+		retry.IsTransientObservation,
+		func(event retry.Event) {
+			k.log.Warn("transient read-only Kubernetes observation failure; retrying",
+				"command", command,
+				"attempt", event.Attempt,
+				"next_attempt", event.Attempt+1,
+				"delay", event.Delay,
+				"error", event.Err,
+			)
+		},
+	)
+	if err != nil {
+		return result, err
+	}
+	if outcome.Attempts > 1 {
+		k.log.Info("read-only Kubernetes observation recovered",
+			"command", command,
+			"attempts", outcome.Attempts,
+			"duration", outcome.Elapsed.Round(time.Millisecond),
+		)
+	}
+	return result, nil
+}
+
 func firstLines(s string, n int) string {
 	s = strings.TrimSpace(s)
 	if s == "" {
@@ -82,7 +122,7 @@ func firstLines(s string, n int) string {
 }
 
 func (k *Kubectl) ServerVersion(ctx context.Context) (string, error) {
-	res, err := k.run(ctx, 30*time.Second, 20*time.Second, executor.OpKubectl, "get", "--raw", "/version")
+	res, err := k.runReadOnly(ctx, 30*time.Second, 20*time.Second, executor.OpKubectl, "get", "--raw", "/version")
 	if err != nil {
 		return "", err
 	}
@@ -96,7 +136,7 @@ func (k *Kubectl) ServerVersion(ctx context.Context) (string, error) {
 }
 
 func (k *Kubectl) LocalVersion(ctx context.Context) (string, error) {
-	res, err := k.run(ctx, 30*time.Second, 20*time.Second, executor.OpKubectl, "version", "--client", "-o", "json")
+	res, err := k.runReadOnly(ctx, 30*time.Second, 20*time.Second, executor.OpKubectl, "version", "--client", "-o", "json")
 	if err != nil {
 		return "", err
 	}
@@ -112,7 +152,7 @@ func (k *Kubectl) LocalVersion(ctx context.Context) (string, error) {
 }
 
 func (k *Kubectl) ServerEndpoint(ctx context.Context) (string, error) {
-	res, err := k.run(ctx, 30*time.Second, 20*time.Second, executor.OpKubectl, "config", "view", "--minify", "-o", "json")
+	res, err := k.runReadOnly(ctx, 30*time.Second, 20*time.Second, executor.OpKubectl, "config", "view", "--minify", "-o", "json")
 	if err != nil {
 		return "", err
 	}
@@ -133,7 +173,7 @@ func (k *Kubectl) ServerEndpoint(ctx context.Context) (string, error) {
 }
 
 func (k *Kubectl) Nodes(ctx context.Context) ([]Node, error) {
-	res, err := k.run(ctx, 60*time.Second, 30*time.Second, executor.OpKubectl, "get", "nodes", "-o", "json")
+	res, err := k.runReadOnly(ctx, 60*time.Second, 30*time.Second, executor.OpKubectl, "get", "nodes", "-o", "json")
 	if err != nil {
 		return nil, err
 	}
@@ -141,7 +181,7 @@ func (k *Kubectl) Nodes(ctx context.Context) ([]Node, error) {
 }
 
 func (k *Kubectl) Node(ctx context.Context, name string) (*Node, error) {
-	res, err := k.run(ctx, 30*time.Second, 20*time.Second, executor.OpKubectl, "get", "node", name, "-o", "json")
+	res, err := k.runReadOnly(ctx, 30*time.Second, 20*time.Second, executor.OpKubectl, "get", "node", name, "-o", "json")
 	if err != nil {
 		return nil, err
 	}
@@ -159,7 +199,7 @@ func (k *Kubectl) Node(ctx context.Context, name string) (*Node, error) {
 }
 
 func (k *Kubectl) ReadyZ(ctx context.Context) ([]ReadyCheck, error) {
-	res, err := k.run(ctx, 30*time.Second, 20*time.Second, executor.OpKubectl, "get", "--raw", "/readyz?verbose")
+	res, err := k.runReadOnly(ctx, 30*time.Second, 20*time.Second, executor.OpKubectl, "get", "--raw", "/readyz?verbose")
 	if err != nil {
 		return nil, err
 	}
@@ -227,7 +267,7 @@ func parseReadyZ(output string) ([]ReadyCheck, error) {
 }
 
 func (k *Kubectl) Pods(ctx context.Context, namespace string) ([]Pod, error) {
-	res, err := k.run(ctx, 60*time.Second, 30*time.Second, executor.OpKubectl, "get", "pods", "-n", namespace, "-o", "json")
+	res, err := k.runReadOnly(ctx, 60*time.Second, 30*time.Second, executor.OpKubectl, "get", "pods", "-n", namespace, "-o", "json")
 	if err != nil {
 		return nil, err
 	}
@@ -242,7 +282,7 @@ func (k *Kubectl) Pods(ctx context.Context, namespace string) ([]Pod, error) {
 }
 
 func (k *Kubectl) Pod(ctx context.Context, namespace, name string) (*Pod, error) {
-	res, err := k.run(ctx, 30*time.Second, 20*time.Second, executor.OpKubectl, "get", "pod", "-n", namespace, name, "-o", "json")
+	res, err := k.runReadOnly(ctx, 30*time.Second, 20*time.Second, executor.OpKubectl, "get", "pod", "-n", namespace, name, "-o", "json")
 	if err != nil {
 		return nil, err
 	}
@@ -258,7 +298,7 @@ func (k *Kubectl) Pod(ctx context.Context, namespace, name string) (*Pod, error)
 }
 
 func (k *Kubectl) PodImage(ctx context.Context, namespace, pod string) (string, error) {
-	res, err := k.run(ctx, 30*time.Second, 20*time.Second, executor.OpKubectl,
+	res, err := k.runReadOnly(ctx, 30*time.Second, 20*time.Second, executor.OpKubectl,
 		"get", "pod", "-n", namespace, pod, "-o", "jsonpath={.spec.containers[0].image}")
 	if err != nil {
 		return "", err
@@ -271,7 +311,7 @@ func (k *Kubectl) PodLogs(ctx context.Context, namespace, pod, container string)
 	if container != "" {
 		args = append(args, "-c", container)
 	}
-	res, err := k.run(ctx, 60*time.Second, 0, executor.OpKubectl, args...)
+	res, err := k.runReadOnly(ctx, 60*time.Second, 0, executor.OpKubectl, args...)
 	if err != nil {
 		return "", err
 	}
@@ -282,7 +322,7 @@ func (k *Kubectl) GetJSON(ctx context.Context, resource string, extra ...string)
 	args := []string{"get", resource}
 	args = append(args, extra...)
 	args = append(args, "-o", "json")
-	res, err := k.run(ctx, 60*time.Second, 30*time.Second, executor.OpKubectl, args...)
+	res, err := k.runReadOnly(ctx, 60*time.Second, 30*time.Second, executor.OpKubectl, args...)
 	if err != nil {
 		return nil, err
 	}
