@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"k8s-upgrade/internal/executor"
+	"k8s-upgrade/internal/retry"
 	"k8s-upgrade/internal/version"
 )
 
@@ -31,14 +32,15 @@ type Manager struct {
 	exec executor.Executor
 	node string
 	opts Options
-	log  *slog.Logger
+	log         *slog.Logger
+	retryPolicy retry.Policy
 }
 
 func New(ex executor.Executor, node string, opts Options, log *slog.Logger) *Manager {
 	if log == nil {
 		log = slog.Default()
 	}
-	return &Manager{exec: ex, node: node, opts: opts, log: log}
+	return &Manager{exec: ex, node: node, opts: opts, log: log, retryPolicy: retry.ObservationPolicy}
 }
 
 // RepoURL renders the per-minor repository for a target version, e.g.
@@ -82,6 +84,31 @@ func (m *Manager) run(ctx context.Context, op executor.Op, timeout time.Duration
 	return res, nil
 }
 
+// runReadOnly retries only idempotent observations. Callers must never use
+// this helper for operations that mutate repository, package or service state.
+func (m *Manager) runReadOnly(ctx context.Context, op executor.Op, timeout time.Duration, path string, args []string, meta map[string]string) (*executor.Result, error) {
+	command := path + " " + strings.Join(args, " ")
+	var result *executor.Result
+	outcome, err := retry.Do(ctx, m.retryPolicy, command, func(attemptCtx context.Context) error {
+		var runErr error
+		result, runErr = m.run(attemptCtx, op, timeout, path, args, meta)
+		return runErr
+	}, retry.IsTransientObservation, func(event retry.Event) {
+		m.log.Warn("transient read-only package observation failure; retrying",
+			"node", m.node, "command", command, "attempt", event.Attempt,
+			"next_attempt", event.Attempt+1, "delay", event.Delay, "error", event.Err)
+	})
+	if err != nil {
+		return result, err
+	}
+	if outcome.Attempts > 1 {
+		m.log.Info("read-only package observation recovered", "node", m.node,
+			"command", command, "attempts", outcome.Attempts,
+			"duration", outcome.Elapsed.Round(time.Millisecond))
+	}
+	return result, nil
+}
+
 func tailStr(s string, n int) string {
 	s = strings.TrimSpace(s)
 	if len(s) <= n {
@@ -108,12 +135,9 @@ func (m *Manager) CheckKeyring(ctx context.Context) (string, error) {
 		Timeout: 30 * time.Second,
 		Meta:    map[string]string{"path": m.opts.KeyringPath},
 	}
-	res, err := m.exec.Run(ctx, cmd)
+	res, err := m.runReadOnly(ctx, cmd.Op, cmd.Timeout, cmd.Path, cmd.Args, cmd.Meta)
 	if err != nil {
-		return "", err
-	}
-	if !res.OK() {
-		return "", fmt.Errorf("APT keyring %s is missing or unreadable on %s: %s", m.opts.KeyringPath, m.node, strings.TrimSpace(res.Stderr))
+		return "", fmt.Errorf("APT keyring %s is missing or unreadable on %s: %w", m.opts.KeyringPath, m.node, err)
 	}
 	fields := strings.Fields(res.Stdout)
 	if len(fields) == 0 {
@@ -131,12 +155,9 @@ func (m *Manager) KeyringFingerprints(ctx context.Context) ([]string, error) {
 		Args:    []string{"--show-keys", "--with-colons", m.opts.KeyringPath},
 		Timeout: 30 * time.Second,
 	}
-	res, err := m.exec.Run(ctx, cmd)
+	res, err := m.runReadOnly(ctx, cmd.Op, cmd.Timeout, cmd.Path, cmd.Args, cmd.Meta)
 	if err != nil {
-		return nil, err
-	}
-	if !res.OK() {
-		return nil, fmt.Errorf("gpg failed: %s", strings.TrimSpace(res.Stderr))
+		return nil, fmt.Errorf("gpg --show-keys failed: %w", err)
 	}
 	var out []string
 	for _, line := range strings.Split(res.Stdout, "\n") {
@@ -156,12 +177,9 @@ func (m *Manager) ReadSource(ctx context.Context) (string, error) {
 		Timeout: 30 * time.Second,
 		Meta:    map[string]string{"path": m.opts.SourceFilePath},
 	}
-	res, err := m.exec.Run(ctx, cmd)
+	res, err := m.runReadOnly(ctx, cmd.Op, cmd.Timeout, cmd.Path, cmd.Args, cmd.Meta)
 	if err != nil {
-		return "", err
-	}
-	if !res.OK() {
-		return "", fmt.Errorf("read %s: %s", m.opts.SourceFilePath, strings.TrimSpace(res.Stderr))
+		return "", fmt.Errorf("read %s: %w", m.opts.SourceFilePath, err)
 	}
 	return res.Stdout, nil
 }
@@ -264,7 +282,7 @@ func (m *Manager) Resolve(ctx context.Context, target version.Version, pkgs []st
 		return nil, err
 	}
 	args := append([]string{"policy"}, pkgs...)
-	res, err := m.run(ctx, executor.OpAptResolve, 2*time.Minute, "apt-cache", args, map[string]string{
+	res, err := m.runReadOnly(ctx, executor.OpAptResolve, 2*time.Minute, "apt-cache", args, map[string]string{
 		"packages": strings.Join(pkgs, ","),
 		"target":   target.String(),
 	})
