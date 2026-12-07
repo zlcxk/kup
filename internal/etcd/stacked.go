@@ -9,7 +9,6 @@ import (
 	"io"
 	"log/slog"
 	"os"
-	"path"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -19,14 +18,11 @@ import (
 	"k8s-upgrade/internal/executor"
 )
 
-var imageRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:/@-]*$`)
-
 const (
 	etcdCertDir       = "/etc/kubernetes/pki/etcd"
 	etcdCAFile        = etcdCertDir + "/ca.crt"
 	etcdServerCert    = etcdCertDir + "/server.crt"
 	etcdServerKey     = etcdCertDir + "/server.key"
-	nodeBackupDir     = "/var/backups/k8s-upgrade"
 	etcdSnapshotPodNS = "kube-system"
 )
 
@@ -319,119 +315,6 @@ func validateSnapshotStatus(output string) error {
 	return nil
 }
 
-func (s *Stacked) snapshotTarget(ctx context.Context) (node, image string, err error) {
-	var lastErr error
-	for _, n := range s.cpNodes {
-		pod := "etcd-" + n
-		img, ierr := s.cluster.PodImage(ctx, etcdSnapshotPodNS, pod)
-		if ierr == nil && img != "" {
-			if !imageRe.MatchString(img) {
-				return "", "", fmt.Errorf("unexpected etcd image reference %q", img)
-			}
-			return n, img, nil
-		}
-		lastErr = ierr
-	}
-	if lastErr == nil {
-		lastErr = fmt.Errorf("no etcd static pod found")
-	}
-	return "", "", fmt.Errorf("select etcd snapshot node: %w", lastErr)
-}
-
-// snapshotViaHost runs etcdctl directly on a control plane node. It requires
-// etcdctl/etcdutl to be installed and the etcd certificates to be present on
-// the host.
-func (s *Stacked) snapshotViaHost(ctx context.Context, destDir, stage string) (*Snapshot, error) {
-	if len(s.cpNodes) == 0 {
-		return nil, fmt.Errorf("no control plane node available for etcd snapshot")
-	}
-	node := s.cpNodes[0]
-	ex, ok := s.execs[node]
-	if !ok {
-		return nil, fmt.Errorf("no executor for control plane node %s", node)
-	}
-	fetcher, ok := ex.(executor.FileFetcher)
-	if !ok {
-		return nil, fmt.Errorf("executor for %s cannot fetch files", node)
-	}
-	if err := os.MkdirAll(destDir, 0o700); err != nil {
-		return nil, err
-	}
-	ts := time.Now().UTC()
-	fileName := fmt.Sprintf("etcd-%s-%s.db", sanitizeStage(stage), ts.Format("20060102T150405Z"))
-	remotePath := path.Join(nodeBackupDir, fileName)
-
-	saveScript := fmt.Sprintf(`set -euo pipefail
-install -d -m 0700 %s
-etcdctl --endpoints=https://127.0.0.1:2379 --cacert=%s --cert=%s --key=%s snapshot save %s >/dev/null
-etcdutl snapshot status %s
-sha256sum %s
-stat -c %%s %s
-`, executor.QuotePOSIX(nodeBackupDir), etcdCAFile, etcdServerCert, etcdServerKey,
-		executor.QuotePOSIX(remotePath), executor.QuotePOSIX(remotePath),
-		executor.QuotePOSIX(remotePath), executor.QuotePOSIX(remotePath))
-
-	cmd := executor.Command{
-		Op:      executor.OpEtcdctl,
-		Path:    "/bin/bash",
-		Args:    []string{"-c", saveScript},
-		Timeout: s.timeout,
-	}
-	res, err := ex.Run(ctx, cmd)
-	if err != nil {
-		return nil, err
-	}
-	if !res.OK() {
-		return nil, fmt.Errorf("etcd snapshot on %s failed (exit %d): %s", node, res.ExitCode, strings.TrimSpace(res.Stderr))
-	}
-	if !strings.Contains(strings.ToLower(res.Stdout), "hash") && !strings.Contains(strings.ToLower(res.Stdout), "revision") {
-		return nil, fmt.Errorf("etcdutl did not confirm the snapshot on %s; refusing to trust it", node)
-	}
-
-	remoteSHA, remoteSize, err := s.remoteFileInfo(ctx, ex, remotePath)
-	if err != nil {
-		return nil, err
-	}
-	localPath := filepath.Join(destDir, fileName)
-	if err := fetcher.FetchFile(ctx, remotePath, localPath); err != nil {
-		return nil, fmt.Errorf("fetch etcd snapshot: %w", err)
-	}
-	localSHA, localSize, err := localFileInfo(localPath)
-	if err != nil {
-		return nil, err
-	}
-	if localSHA != remoteSHA || localSize != remoteSize {
-		return nil, fmt.Errorf("etcd snapshot checksum/size mismatch after transfer (remote %s/%d, local %s/%d)",
-			remoteSHA, remoteSize, localSHA, localSize)
-	}
-	return &Snapshot{Path: localPath, SHA256: localSHA, Size: localSize, TakenAt: ts, Node: node, Verified: true, Tool: "etcdutl"}, nil
-}
-
-func (s *Stacked) remoteFileInfo(ctx context.Context, ex executor.Executor, path string) (string, int64, error) {
-	cmd := executor.Command{
-		Op:      executor.OpSha256,
-		Path:    "/bin/sh",
-		Args:    []string{"-c", "sha256sum " + executor.QuotePOSIX(path) + " && stat -c %s " + executor.QuotePOSIX(path)},
-		Timeout: 2 * time.Minute,
-		Meta:    map[string]string{"path": path},
-	}
-	res, err := ex.Run(ctx, cmd)
-	if err != nil {
-		return "", 0, err
-	}
-	if !res.OK() {
-		return "", 0, fmt.Errorf("stat snapshot on %s: %s", s.cpNodes, strings.TrimSpace(res.Stderr))
-	}
-	lines := strings.Fields(res.Stdout)
-	if len(lines) < 2 {
-		return "", 0, fmt.Errorf("unexpected sha256sum/stat output: %q", res.Stdout)
-	}
-	// sha256sum prints "<hash>  <path>", stat prints the size on its own line.
-	var size int64
-	fmt.Sscanf(lines[len(lines)-1], "%d", &size)
-	return lines[0], size, nil
-}
-
 func localFileInfo(path string) (string, int64, error) {
 	f, err := os.Open(path)
 	if err != nil {
@@ -444,20 +327,6 @@ func localFileInfo(path string) (string, int64, error) {
 		return "", 0, err
 	}
 	return hex.EncodeToString(h.Sum(nil)), n, nil
-}
-
-func (s *Stacked) podDiagnostics(ctx context.Context, pod string) string {
-	var b strings.Builder
-	for _, c := range []string{"save", "verify"} {
-		logs, err := s.cluster.PodLogs(ctx, etcdSnapshotPodNS, pod, c)
-		if err != nil {
-			continue
-		}
-		if strings.TrimSpace(logs) != "" {
-			fmt.Fprintf(&b, "--- container %s ---\n%s\n", c, strings.TrimSpace(logs))
-		}
-	}
-	return b.String()
 }
 
 func sanitizeStage(stage string) string {
