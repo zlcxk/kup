@@ -116,13 +116,26 @@ func (e *Executor) Run(ctx context.Context, cmd executor.Command) (*executor.Res
 	case executor.OpAptSimulate:
 		specs := strings.Split(cmd.Meta["packages"], ",")
 		allowHeld := containsArg(cmd.Args, "--allow-change-held-packages")
+		var out strings.Builder
 		for _, spec := range specs {
-			name, _, _ := strings.Cut(spec, "=")
+			name, version, _ := strings.Cut(spec, "=")
 			if e.Host.Holds[name] && !allowHeld {
 				return result(cmd, "", 100, "E: Held packages were changed and -y was used without --allow-change-held-packages."), nil
 			}
+			fmt.Fprintf(&out, "Inst %s [%s] (%s Simulation)\n", name, e.Host.Installed[name], version)
 		}
-		return result(cmd, "Inst kubeadm [1.34.13-1.1] (Simulation)", 0, ""), nil
+		for _, change := range e.Host.SimulatedChanges {
+			fields := strings.Fields(change)
+			if len(fields) >= 2 {
+				pkg := fields[1]
+				if e.Host.Holds[pkg] && !allowHeld {
+					return result(cmd, "", 100, "E: Held packages were changed and -y was used without --allow-change-held-packages."), nil
+				}
+			}
+			out.WriteString(change)
+			out.WriteByte('\n')
+		}
+		return result(cmd, out.String(), 0, ""), nil
 
 	case executor.OpAptInstall:
 		specs := strings.Split(cmd.Meta["packages"], ",")
