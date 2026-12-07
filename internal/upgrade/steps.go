@@ -1,6 +1,7 @@
 package upgrade
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"sort"
@@ -272,7 +273,7 @@ func kubeletRestartedStep() Step {
 	return Step{
 		ID: state.StepKubeletRestarted, Mutation: true,
 		Verify: func(c *NodeContext) (state.Verdict, string) {
-			active, err := c.serviceActive()
+			active, err := c.serviceActive(c.Ctx)
 			if err != nil {
 				return verifiable(state.Unknown, "cannot determine kubelet service state: "+err.Error())
 			}
@@ -300,7 +301,9 @@ func kubeletRestartedStep() Step {
 			// Give kubelet a moment, then require it to be active.
 			deadline := time.Now().Add(60 * time.Second)
 			for {
-				active, err := c.serviceActive()
+				probeCtx, cancel := context.WithDeadline(c.Ctx, deadline)
+				active, err := c.serviceActive(probeCtx)
+				cancel()
 				if err == nil && active {
 					return nil
 				}
