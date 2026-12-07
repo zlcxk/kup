@@ -77,8 +77,8 @@ func (a *App) clusterCmd() *cobra.Command {
 			}
 
 			engine := health.New(client, rt.Config, rt.Config.Cluster.UpgradeVersions[0], log)
-			fmt.Printf("\nCilium:\n")
-			for _, r := range engine.CiliumChecks(ctx) {
+			fmt.Printf("\nCNI:\n")
+			for _, r := range engine.CNIChecks(ctx) {
 				fmt.Printf("  [%s] %s: %s\n", r.Status, r.Title, r.Detail)
 			}
 			if len(rt.Warnings) > 0 {
