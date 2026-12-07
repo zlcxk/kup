@@ -38,7 +38,7 @@ func (m *Manager) PackageVersion(ctx context.Context, pkg string) (string, error
 		Env:     []string{"LC_ALL=C"},
 		Meta:    map[string]string{"package": pkg},
 	}
-	res, err := m.exec.Run(ctx, cmd)
+	res, err := m.runReadOnly(ctx, cmd.Op, cmd.Timeout, cmd.Path, cmd.Args, cmd.Meta)
 	if err != nil {
 		return "", err
 	}
@@ -63,7 +63,7 @@ func (m *Manager) HoldState(ctx context.Context, pkgs []string) (map[string]bool
 		Timeout: 30 * time.Second,
 		Env:     []string{"LC_ALL=C"},
 	}
-	res, err := m.exec.Run(ctx, cmd)
+	res, err := m.runReadOnly(ctx, cmd.Op, cmd.Timeout, cmd.Path, cmd.Args, cmd.Meta)
 	if err != nil {
 		return nil, err
 	}
@@ -98,8 +98,6 @@ func (m *Manager) SetHolds(ctx context.Context, pkgs []string, hold bool) error 
 	return err
 }
 
-// SimulateInstall runs `apt-get -s install` for the exact versions so
-// dependency problems surface before the first package is touched.
 // SimulateInstall runs `apt-get -s install` for the exact versions so
 // dependency problems surface before the first package is touched. If one of
 // the requested packages is held, the simulation explicitly permits changing
@@ -145,7 +143,7 @@ func (m *Manager) SimulateInstall(ctx context.Context, exact map[string]string) 
 	}
 	args = append(args, "install", "-y", "--no-install-recommends")
 	args = append(args, specs...)
-	_, err = m.run(ctx, executor.OpAptSimulate, m.opts.APTTimeout, "apt-get", args, map[string]string{
+	_, err = m.runReadOnly(ctx, executor.OpAptSimulate, m.opts.APTTimeout, "apt-get", args, map[string]string{
 		"packages": strings.Join(specs, ","),
 		"held":     fmt.Sprintf("%t", hasHeldTarget),
 	})
