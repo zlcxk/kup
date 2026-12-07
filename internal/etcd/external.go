@@ -87,7 +87,7 @@ func (e *External) run(ctx context.Context, timeout time.Duration, args []string
 func (e *External) runReadOnly(ctx context.Context, timeout time.Duration, args []string) (*executor.Result, error) {
 	command := "etcdctl " + strings.Join(args, " ")
 	var result *executor.Result
-	outcome, err := retry.Do(ctx, retry.ObservationPolicy, command, func(attemptCtx context.Context) error {
+	outcome, err := retry.Do(ctx, retry.PolicyForTimeout(retry.ObservationPolicy, timeout), command, func(attemptCtx context.Context) error {
 		var runErr error
 		result, runErr = e.run(attemptCtx, timeout, args)
 		return runErr
