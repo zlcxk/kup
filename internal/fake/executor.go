@@ -141,6 +141,12 @@ func (e *Executor) Run(ctx context.Context, cmd executor.Command) (*executor.Res
 		}
 		for _, spec := range specs {
 			name, _, _ := strings.Cut(spec, "=")
+			// Installing a new kubelet package must not imply that the running
+			// kubelet has restarted. The systemctl restart mutation below is
+			// what advances the simulated running version.
+			if name == "kubelet" {
+				continue
+			}
 			e.Host.setUpstreamVersion(name)
 		}
 		return result(cmd, "Setting up packages...", 0, ""), nil
