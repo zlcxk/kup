@@ -152,6 +152,9 @@ func (k *Kubectl) Node(ctx context.Context, name string) (*Node, error) {
 	if len(nodes) != 1 {
 		return nil, fmt.Errorf("expected one node, got %d", len(nodes))
 	}
+	if nodes[0].Name != name {
+		return nil, fmt.Errorf("expected node %q, got %q", name, nodes[0].Name)
+	}
 	return &nodes[0], nil
 }
 
@@ -450,17 +453,36 @@ func parseNodeEntry(e nodeEntry) (Node, error) {
 
 func parseNodes(data []byte) ([]Node, error) {
 	var envelope struct {
-		Kind  string     `json:"kind"`
-		Items []nodeEntry `json:"items"`
+		Kind  string            `json:"kind"`
+		Items []json.RawMessage `json:"items"`
 	}
 	if err := json.Unmarshal(data, &envelope); err != nil {
 		return nil, fmt.Errorf("parse nodes: %w", err)
 	}
 
 	switch envelope.Kind {
-	case "NodeList":
+	case "NodeList", "List":
 		out := make([]Node, 0, len(envelope.Items))
-		for i, entry := range envelope.Items {
+		for i, raw := range envelope.Items {
+			// A generic Kubernetes List does not identify its resource type at
+			// the top level. Require every item to explicitly identify itself
+			// as a Node rather than interpreting arbitrary objects as nodes.
+			if envelope.Kind == "List" {
+				var itemKind struct {
+					Kind string `json:"kind"`
+				}
+				if err := json.Unmarshal(raw, &itemKind); err != nil {
+					return nil, fmt.Errorf("parse nodes: items[%d]: %w", i, err)
+				}
+				if itemKind.Kind != "Node" {
+					return nil, fmt.Errorf("parse nodes: items[%d] in generic List has kind %q, want Node", i, itemKind.Kind)
+				}
+			}
+
+			var entry nodeEntry
+			if err := json.Unmarshal(raw, &entry); err != nil {
+				return nil, fmt.Errorf("parse nodes: items[%d]: %w", i, err)
+			}
 			node, err := parseNodeEntry(entry)
 			if err != nil {
 				return nil, fmt.Errorf("parse nodes: items[%d]: %w", i, err)
@@ -479,7 +501,7 @@ func parseNodes(data []byte) ([]Node, error) {
 		}
 		return []Node{node}, nil
 	default:
-		return nil, fmt.Errorf("parse nodes: response kind %q is neither Node nor NodeList", envelope.Kind)
+		return nil, fmt.Errorf("parse nodes: response kind %q is neither Node, NodeList nor List", envelope.Kind)
 	}
 }
 
@@ -524,21 +546,36 @@ func parsePodEntry(e podEntry) Pod {
 }
 
 func parsePods(data []byte) ([]Pod, error) {
-	// "kubectl get pods -o json" returns a PodList, while
-	// "kubectl get pod NAME -o json" returns a single Pod object.
-	// Accept both shapes so named static-pod lookups are parsed correctly.
+	// kubectl may return a typed Pod/PodList, or a generic Kubernetes List
+	// containing typed Pod items. Validate generic List item kinds strictly.
 	var envelope struct {
-		Kind  string     `json:"kind"`
-		Items []podEntry `json:"items"`
+		Kind  string            `json:"kind"`
+		Items []json.RawMessage `json:"items"`
 	}
 	if err := json.Unmarshal(data, &envelope); err != nil {
 		return nil, fmt.Errorf("parse pods: %w", err)
 	}
 
 	switch envelope.Kind {
-	case "PodList":
+	case "PodList", "List":
 		out := make([]Pod, 0, len(envelope.Items))
-		for i, entry := range envelope.Items {
+		for i, raw := range envelope.Items {
+			if envelope.Kind == "List" {
+				var itemKind struct {
+					Kind string `json:"kind"`
+				}
+				if err := json.Unmarshal(raw, &itemKind); err != nil {
+					return nil, fmt.Errorf("parse pods: items[%d]: %w", i, err)
+				}
+				if itemKind.Kind != "Pod" {
+					return nil, fmt.Errorf("parse pods: items[%d] in generic List has kind %q, want Pod", i, itemKind.Kind)
+				}
+			}
+
+			var entry podEntry
+			if err := json.Unmarshal(raw, &entry); err != nil {
+				return nil, fmt.Errorf("parse pods: items[%d]: %w", i, err)
+			}
 			if strings.TrimSpace(entry.Metadata.Name) == "" {
 				return nil, fmt.Errorf("parse pods: items[%d] has no metadata.name", i)
 			}
@@ -555,6 +592,6 @@ func parsePods(data []byte) ([]Pod, error) {
 		}
 		return []Pod{parsePodEntry(single)}, nil
 	default:
-		return nil, fmt.Errorf("parse pods: response kind %q is neither Pod nor PodList", envelope.Kind)
+		return nil, fmt.Errorf("parse pods: response kind %q is neither Pod, PodList nor List", envelope.Kind)
 	}
 }
