@@ -25,6 +25,7 @@ type Env struct {
 	Endpoint      string
 	Cilium        bool
 	CiliumVersion string
+	Calico        bool
 	CoreDNS       bool
 	Gateway       bool
 	KubeProxy     bool
@@ -158,7 +159,7 @@ func (c *Cluster) podsFor(namespace string) []cluster.Pod {
 		}
 		if c.env.Cilium {
 			for i := range c.env.Order {
-				out = append(out, cluster.Pod{Name: fmt.Sprintf("cilium-%05d", i), Namespace: namespace, Phase: "Running", Ready: true,
+				out = append(out, cluster.Pod{Name: fmt.Sprintf("cilium-%05d", i), Namespace: namespace, NodeName: name, Phase: "Running", Ready: true,
 					Labels: map[string]string{"k8s-app": "cilium"}, Images: []string{"quay.io/cilium/cilium:" + c.env.CiliumVersion}})
 			}
 			out = append(out, cluster.Pod{Name: "cilium-operator-abc", Namespace: namespace, Phase: "Running", Ready: true,
@@ -171,6 +172,18 @@ func (c *Cluster) podsFor(namespace string) []cluster.Pod {
 		if c.env.KubeProxy {
 			out = append(out, cluster.Pod{Name: "kube-proxy-abc", Namespace: namespace, Phase: "Running", Ready: true,
 				Labels: map[string]string{"k8s-app": "kube-proxy"}})
+		}
+		return out
+	case "calico-system":
+		var out []cluster.Pod
+		if c.env.Calico {
+			for _, name := range c.env.Order {
+				out = append(out, cluster.Pod{Name: "calico-node-" + name, Namespace: namespace, NodeName: name,
+					Phase: "Running", Ready: true, Labels: map[string]string{"k8s-app": "calico-node"},
+					Images: []string{"docker.io/calico/node:v3.29.0"}})
+			}
+			out = append(out, cluster.Pod{Name: "calico-kube-controllers-abc", Namespace: namespace,
+				Phase: "Running", Ready: true, Labels: map[string]string{"k8s-app": "calico-kube-controllers"}})
 		}
 		return out
 	case "default":
@@ -271,14 +284,26 @@ func (c *Cluster) GetJSON(ctx context.Context, resource string, extra ...string)
 
 func (c *Cluster) allPodsJSON() ([]byte, error) {
 	var items []map[string]any
-	for _, ns := range []string{"kube-system", "default", "monitoring"} {
+	for _, ns := range []string{"kube-system", "calico-system", "default", "monitoring"} {
 		for _, p := range c.podsFor(ns) {
+			nodeName := p.NodeName
+			if nodeName == "" && len(c.env.Order) > 0 {
+				nodeName = c.env.Order[0]
+			}
+			containers := make([]any, 0, len(p.Images))
+			for _, img := range p.Images {
+				containers = append(containers, map[string]any{"image": img})
+			}
 			items = append(items, map[string]any{
 				"metadata": map[string]any{
-					"name": p.Name, "namespace": ns,
+					"name": p.Name, "namespace": ns, "labels": p.Labels,
 					"ownerReferences": []any{map[string]any{"kind": "ReplicaSet"}},
 				},
-				"spec": map[string]any{"nodeName": c.env.Order[0]},
+				"spec": map[string]any{"nodeName": nodeName, "containers": containers},
+				"status": map[string]any{
+					"phase": p.Phase,
+					"containerStatuses": []any{map[string]any{"ready": p.Ready}},
+				},
 			})
 		}
 	}
