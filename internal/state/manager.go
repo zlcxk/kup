@@ -120,59 +120,63 @@ func (m *Manager) ReconcileStep(node string, id StepID, note string) error {
 	if !IsMutationStep(id) {
 		return fmt.Errorf("step %s is read-only and cannot be manually reconciled", id)
 	}
-	var reconcileErr error
-	err := m.Update(func(stage *StageState) {
-		n := stage.Node(node)
-		if n == nil {
-			reconcileErr = fmt.Errorf("node %s is missing from upgrade state", node)
-			return
-		}
-		s := n.Steps[id]
-		if s == nil {
-			reconcileErr = fmt.Errorf("step %s has no saved state for node %s", id, node)
-			return
-		}
-		uncertain := strings.Contains(strings.ToLower(s.Error), "remote execution outcome uncertain:")
-		if s.Status != StepRunning && !((s.Status == StepFailed || s.Status == StepInterrupted) && uncertain) {
-			reconcileErr = fmt.Errorf("step %s on %s is %s and is not an unreconciled uncertain operation", id, node, s.Status)
-			return
-		}
 
-		index := len(AllSteps)
-		for i, candidate := range AllSteps {
-			if candidate == id {
-				index = i
-				break
-			}
-		}
-		if index == len(AllSteps) {
-			reconcileErr = fmt.Errorf("unknown step %q", id)
-			return
-		}
-
-		now := time.Now().UTC()
-		for _, later := range AllSteps[index+1:] {
-			n.Steps[later] = &StepState{Status: StepPending}
-		}
-		s.Status = StepPending
-		s.StartedAt = nil
-		s.EndedAt = nil
-		s.Error = ""
-		s.Evidence = "operator reconciled; resume will verify the postcondition"
-		s.ReconciledAt = &now
-		s.ReconciliationNote = note
-		n.CurrentStep = id
-		n.Status = NodePending
-		n.LastError = ""
-		n.EndedAt = nil
-		stage.Status = StatusPaused
-		stage.Phase = "OperatorReconciled"
-		stage.LastError = ""
-	})
-	if err != nil {
-		return err
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.stage == nil {
+		return fmt.Errorf("state manager has no stage")
 	}
-	return reconcileErr
+	if m.store == nil {
+		return fmt.Errorf("state manager has no store")
+	}
+	if m.stage.Status == StatusCompleted {
+		return fmt.Errorf("stage %s is already completed", m.stage.Stage)
+	}
+
+	n := m.stage.Node(node)
+	if n == nil {
+		return fmt.Errorf("node %s is missing from upgrade state", node)
+	}
+	s := n.Steps[id]
+	if s == nil {
+		return fmt.Errorf("step %s has no saved state for node %s", id, node)
+	}
+	uncertain := strings.Contains(strings.ToLower(s.Error), "remote execution outcome uncertain:")
+	if s.Status != StepRunning && !((s.Status == StepFailed || s.Status == StepInterrupted) && uncertain) {
+		return fmt.Errorf("step %s on %s is %s and is not an unreconciled uncertain operation", id, node, s.Status)
+	}
+
+	index := len(AllSteps)
+	for i, candidate := range AllSteps {
+		if candidate == id {
+			index = i
+			break
+		}
+	}
+	if index == len(AllSteps) {
+		return fmt.Errorf("unknown step %q", id)
+	}
+
+	now := time.Now().UTC()
+	for _, later := range AllSteps[index+1:] {
+		n.Steps[later] = &StepState{Status: StepPending}
+	}
+	s.Status = StepPending
+	s.StartedAt = nil
+	s.EndedAt = nil
+	s.Error = ""
+	s.Evidence = "operator reconciled; resume will verify the postcondition"
+	s.ReconciledAt = &now
+	s.ReconciliationNote = note
+	n.CurrentStep = id
+	n.Status = NodePending
+	n.LastError = ""
+	n.EndedAt = nil
+	m.stage.Status = StatusPaused
+	m.stage.Phase = "OperatorReconciled"
+	m.stage.LastError = ""
+	m.stage.UpdatedAt = now
+	return m.store.Save(m.stage)
 }
 
 func (m *Manager) SkipStep(node string, id StepID, evidence string) error {
