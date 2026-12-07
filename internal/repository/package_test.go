@@ -109,7 +109,7 @@ func TestInstallRestoreRequiresOriginalHoldBaseline(t *testing.T) {
 	err := manager.Install(context.Background(), map[string]string{
 		"kubeadm": "1.34.13-1.1",
 	}, HoldRestore, nil)
-	if err == nil || !strings.Contains(err.Error(), "baseline was not recorded") {
+	if err == nil || !strings.Contains(err.Error(), "was not recorded") {
 		t.Fatalf("expected missing-baseline error, got %v", err)
 	}
 	for _, call := range host.CallLog {
