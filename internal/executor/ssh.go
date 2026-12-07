@@ -79,6 +79,48 @@ func BuildSSHArgs(cfg SSHConfig, addr, remoteCmd string) []string {
 	return args
 }
 
+// SSHHostKeyError indicates that OpenSSH refused the connection because the
+// host identity is missing from, or conflicts with, the configured known_hosts
+// file. No remote command was started in this case.
+type SSHHostKeyError struct {
+	Address        string
+	KnownHostsFile string
+	Port           int
+	Changed        bool
+	Detail         string
+}
+
+func (e *SSHHostKeyError) Error() string {
+	file := e.KnownHostsFile
+	if file == "" {
+		file = "(OpenSSH default known_hosts)"
+	}
+	if e.Changed {
+		return fmt.Sprintf("SSH host key mismatch for %s:%d (known_hosts: %s): %s; verify the host identity and fingerprint out of band before changing any trusted key",
+			e.Address, e.Port, file, e.Detail)
+	}
+	return fmt.Sprintf("SSH host key for %s:%d is not trusted in %s: %s; verify the fingerprint out of band, then add the verified key to that exact file (StrictHostKeyChecking remains enabled)",
+		e.Address, e.Port, file, e.Detail)
+}
+
+func classifyHostKeyError(addr string, cfg SSHConfig, stderr string) error {
+	msg := strings.TrimSpace(stderr)
+	lower := strings.ToLower(msg)
+	changed := strings.Contains(lower, "remote host identification has changed") ||
+		strings.Contains(lower, "host key verification failed") && strings.Contains(lower, "offending")
+	unknown := strings.Contains(lower, "no ed25519 host key is known") ||
+		strings.Contains(lower, "no ecdsa host key is known") ||
+		strings.Contains(lower, "no rsa host key is known") ||
+		strings.Contains(lower, "host key verification failed")
+	if !changed && !unknown {
+		return nil
+	}
+	return &SSHHostKeyError{
+		Address: addr, KnownHostsFile: cfg.KnownHostsFile, Port: cfg.Port,
+		Changed: changed, Detail: msg,
+	}
+}
+
 func (s *SSH) remoteCommand(cmd Command, timeout time.Duration) string {
 	argv := make([]string, 0, len(cmd.Args)+1)
 	argv = append(argv, cmd.Path)
@@ -148,6 +190,11 @@ func (s *SSH) Run(ctx context.Context, cmd Command) (*Result, error) {
 		case errors.As(err, &exitErr):
 			res.ExitCode = exitErr.ExitCode()
 			if res.ExitCode == 255 {
+				if hostKeyErr := classifyHostKeyError(s.Addr, s.Cfg, res.Stderr); hostKeyErr != nil {
+					// Host-key rejection happens before the remote command starts.
+					// It is a trust/configuration failure, not an uncertain execution.
+					return res, hostKeyErr
+				}
 				return res, &RemoteExecutionUncertainError{
 					Cause: fmt.Errorf("ssh transport exited with status 255: %s", strings.TrimSpace(res.Stderr)),
 				}
