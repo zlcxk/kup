@@ -119,7 +119,7 @@ func (e *Engine) Preflight(ctx context.Context, facts map[string]Facts) []Result
 	var out []Result
 	out = append(out, e.SystemChecks(facts)...)
 	out = append(out, e.ClusterChecks(ctx)...)
-	out = append(out, e.CiliumChecks(ctx)...)
+	out = append(out, e.CNIChecks(ctx)... )
 	return out
 }
 
