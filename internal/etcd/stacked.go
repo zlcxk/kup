@@ -148,7 +148,7 @@ func (s *Stacked) etcdctl(ctx context.Context, pod string, args ...string) (stri
 	argv = append(argv, args...)
 	var output string
 	command := "etcdctl " + strings.Join(args, " ")
-	outcome, err := retry.Do(ctx, retry.ObservationPolicy, command, func(attemptCtx context.Context) error {
+	outcome, err := retry.Do(ctx, retry.PolicyForTimeout(retry.ObservationPolicy, 60*time.Second), command, func(attemptCtx context.Context) error {
 		res, runErr := s.cluster.ExecInPod(attemptCtx, etcdSnapshotPodNS, pod, argv)
 		if runErr != nil {
 			return runErr
