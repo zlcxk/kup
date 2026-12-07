@@ -607,60 +607,93 @@ func inventoryChecks(rt *config.Runtime, nodes []cluster.Node) []health.Result {
 
 func endpointChecks(ctx context.Context, rt *config.Runtime, nodes []cluster.Node, endpoint, readErr string) []health.Result {
 	blocking := health.SeverityBlocking
+	result := func(status health.Status, detail string) []health.Result {
+		return []health.Result{{ID: "endpoint", Title: "Kubeconfig endpoint", Status: status, Severity: blocking, Detail: detail}}
+	}
 	if readErr != "" {
-		return []health.Result{{ID: "endpoint", Title: "Kubeconfig endpoint", Status: health.NOT_CHECKED,
-			Severity: blocking, Detail: "cannot read kubeconfig API server endpoint: " + readErr}}
+		return result(health.NOT_CHECKED, "cannot read kubeconfig API server endpoint: "+readErr)
 	}
 	if strings.TrimSpace(endpoint) == "" {
-		return []health.Result{{ID: "endpoint", Title: "Kubeconfig endpoint", Status: health.NOT_CHECKED,
-			Severity: blocking, Detail: "kubeconfig server endpoint is empty"}}
+		return result(health.NOT_CHECKED, "kubeconfig server endpoint is empty")
 	}
 	u, err := url.Parse(endpoint)
 	if err != nil || u.Scheme != "https" || u.Hostname() == "" {
-		return []health.Result{{ID: "endpoint", Title: "Kubeconfig endpoint", Status: health.FAIL,
-			Severity: blocking, Detail: "invalid kubeconfig API server endpoint " + endpoint + "; expected an https URL with a host"}}
+		return result(health.FAIL, "invalid kubeconfig API server endpoint "+endpoint+"; expected an https URL with a host")
 	}
 	host := strings.TrimSpace(u.Hostname())
+
+	// Apply the single-control-plane exception only after proving that the
+	// inventory and observed cluster agree on the complete control-plane set.
+	inventoryCP := map[string]bool{}
 	for _, n := range rt.Nodes {
-		if n.IsControlPlane() && (strings.EqualFold(host, n.Address) || strings.EqualFold(host, n.Name)) {
-			return []health.Result{{ID: "endpoint", Title: "Kubeconfig endpoint", Status: health.FAIL, Severity: blocking,
-				Detail: fmt.Sprintf("kubeconfig points directly at control plane node %s (%s); use the API load balancer/VIP", n.Name, host)}}
+		if n.IsControlPlane() {
+			inventoryCP[n.Name] = true
 		}
 	}
+	clusterCP := map[string]cluster.Node{}
 	for _, n := range nodes {
-		if n.IsControlPlane && n.InternalIP != "" && strings.EqualFold(host, n.InternalIP) {
-			return []health.Result{{ID: "endpoint", Title: "Kubeconfig endpoint", Status: health.FAIL, Severity: blocking,
-				Detail: fmt.Sprintf("kubeconfig points directly at control plane node %s (%s); use the API load balancer/VIP", n.Name, host)}}
+		if n.IsControlPlane {
+			clusterCP[n.Name] = n
+		}
+	}
+	if len(inventoryCP) == 0 || len(inventoryCP) != len(clusterCP) {
+		return result(health.NOT_CHECKED, fmt.Sprintf("cannot determine a consistent control-plane topology: inventory has %d control-plane nodes but the cluster reports %d", len(inventoryCP), len(clusterCP)))
+	}
+	for name := range inventoryCP {
+		if _, ok := clusterCP[name]; !ok {
+			return result(health.NOT_CHECKED, fmt.Sprintf("control-plane inventory does not match the cluster: node %s is not observed as a control plane", name))
+		}
+	}
+	singleControlPlane := len(clusterCP) == 1
+
+	controlPlaneIPs := map[string]string{}
+	for _, n := range rt.Nodes {
+		if !n.IsControlPlane() {
+			continue
+		}
+		if ip := net.ParseIP(n.Address); ip != nil {
+			controlPlaneIPs[ip.String()] = n.Name
+		}
+		if strings.EqualFold(host, n.Address) || strings.EqualFold(host, n.Name) {
+			if singleControlPlane {
+				return result(health.PASS, fmt.Sprintf("direct connection to the only control-plane node %s is allowed for a single-control-plane cluster; configure a stable API endpoint before adding control-plane nodes", n.Name))
+			}
+			return result(health.FAIL, fmt.Sprintf("kubeconfig points directly at control-plane node %s (%s); multi-control-plane clusters require a stable API load balancer/VIP", n.Name, host))
+		}
+	}
+	for _, n := range clusterCP {
+		if n.InternalIP != "" {
+			if ip := net.ParseIP(n.InternalIP); ip != nil {
+				controlPlaneIPs[ip.String()] = n.Name
+			}
+			if strings.EqualFold(host, n.InternalIP) {
+				if singleControlPlane {
+					return result(health.PASS, fmt.Sprintf("direct connection to the only control-plane node %s is allowed for a single-control-plane cluster; configure a stable API endpoint before adding control-plane nodes", n.Name))
+				}
+				return result(health.FAIL, fmt.Sprintf("kubeconfig points directly at control-plane node %s (%s); multi-control-plane clusters require a stable API load balancer/VIP", n.Name, host))
+			}
+		}
+		if strings.EqualFold(host, n.Name) {
+			if singleControlPlane {
+				return result(health.PASS, fmt.Sprintf("direct connection to the only control-plane node %s is allowed for a single-control-plane cluster; configure a stable API endpoint before adding control-plane nodes", n.Name))
+			}
+			return result(health.FAIL, fmt.Sprintf("kubeconfig points directly at control-plane node %s (%s); multi-control-plane clusters require a stable API load balancer/VIP", n.Name, host))
 		}
 	}
 
 	endpointIPs, resolveErr := resolveEndpointIPs(ctx, host)
 	if resolveErr != nil {
-		return []health.Result{{ID: "endpoint", Title: "Kubeconfig endpoint", Status: health.MANUAL,
-			Severity: blocking, Detail: fmt.Sprintf("cannot resolve API endpoint host %q to verify it is not a control-plane address: %v", host, resolveErr)}}
-	}
-	controlPlaneIPs := map[string]string{}
-	for _, n := range rt.Nodes {
-		if n.IsControlPlane() {
-			if ip := net.ParseIP(n.Address); ip != nil {
-				controlPlaneIPs[ip.String()] = n.Name
-			}
-		}
-	}
-	for _, n := range nodes {
-		if n.IsControlPlane && n.InternalIP != "" {
-			if ip := net.ParseIP(n.InternalIP); ip != nil {
-				controlPlaneIPs[ip.String()] = n.Name
-			}
-		}
+		return result(health.MANUAL, fmt.Sprintf("cannot resolve API endpoint host %q to verify it is not a control-plane address: %v", host, resolveErr))
 	}
 	for _, ip := range endpointIPs {
 		if name, found := controlPlaneIPs[ip.String()]; found {
-			return []health.Result{{ID: "endpoint", Title: "Kubeconfig endpoint", Status: health.FAIL, Severity: blocking,
-				Detail: fmt.Sprintf("kubeconfig endpoint %s resolves to control plane node %s (%s); use the API load balancer/VIP", endpoint, name, ip)}}
+			if singleControlPlane {
+				return result(health.PASS, fmt.Sprintf("endpoint %s resolves to the only control-plane node %s; direct access is allowed for a single-control-plane cluster, but a stable API endpoint is recommended before adding control-plane nodes", endpoint, name))
+			}
+			return result(health.FAIL, fmt.Sprintf("kubeconfig endpoint %s resolves to control-plane node %s (%s); multi-control-plane clusters require a stable API load balancer/VIP", endpoint, name, ip))
 		}
 	}
-	return []health.Result{{ID: "endpoint", Title: "Kubeconfig endpoint", Status: health.PASS, Detail: endpoint}}
+	return result(health.PASS, endpoint)
 }
 
 func resolveEndpointIPs(ctx context.Context, host string) ([]net.IP, error) {

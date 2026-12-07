@@ -2,6 +2,7 @@ package upgrade
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	"k8s-upgrade/internal/cluster"
@@ -29,8 +30,8 @@ func TestEndpointChecksFailClosed(t *testing.T) {
 	}{
 		{name: "missing endpoint", want: health.NOT_CHECKED},
 		{name: "read error", endpoint: "https://10.0.0.100:6443", readErr: "kubeconfig unreadable", want: health.NOT_CHECKED},
-		{name: "direct control plane IP", endpoint: "https://10.0.0.11:6443", want: health.FAIL},
-		{name: "direct control plane name", endpoint: "https://cp-2:6443", want: health.FAIL},
+		{name: "direct control plane IP in HA", endpoint: "https://10.0.0.11:6443", want: health.FAIL},
+		{name: "direct control plane name in HA", endpoint: "https://cp-2:6443", want: health.FAIL},
 		{name: "invalid scheme", endpoint: "http://10.0.0.100:6443", want: health.FAIL},
 		{name: "VIP", endpoint: "https://10.0.0.100:6443", want: health.PASS},
 	}
@@ -44,6 +45,29 @@ func TestEndpointChecksFailClosed(t *testing.T) {
 			}
 		})
 	}
+
+	singleRT := &config.Runtime{Config: &config.Config{}, Nodes: []config.Node{
+		{Name: "master01", Address: "172.30.170.254", Role: config.RoleFirstControlPlane},
+	}}
+	singleNodes := []cluster.Node{{Name: "master01", InternalIP: "172.30.170.254", IsControlPlane: true}}
+	for _, endpoint := range []string{"https://master01:6443", "https://172.30.170.254:6443"} {
+		t.Run("single control plane allows direct endpoint "+endpoint, func(t *testing.T) {
+			results := endpointChecks(context.Background(), singleRT, singleNodes, endpoint, "")
+			if len(results) != 1 || results[0].Status != health.PASS || results[0].Blocking() {
+				t.Fatalf("single-control-plane direct endpoint should pass without blocking: %+v", results)
+			}
+			if !strings.Contains(results[0].Detail, "single-control-plane") {
+				t.Fatalf("expected explicit single-control-plane rationale, got %q", results[0].Detail)
+			}
+		})
+	}
+
+	t.Run("inconsistent control-plane inventory blocks", func(t *testing.T) {
+		results := endpointChecks(context.Background(), singleRT, nodes, "https://10.0.0.100:6443", "")
+		if len(results) != 1 || results[0].Status != health.NOT_CHECKED || !results[0].Blocking() {
+			t.Fatalf("inconsistent topology must block endpoint verification: %+v", results)
+		}
+	})
 }
 
 func TestVersionChecksBlockPartialAPIServerObservation(t *testing.T) {
