@@ -158,7 +158,7 @@ func (c *Cluster) podsFor(namespace string) []cluster.Pod {
 			)
 		}
 		if c.env.Cilium {
-			for i := range c.env.Order {
+			for i, name := range c.env.Order {
 				out = append(out, cluster.Pod{Name: fmt.Sprintf("cilium-%05d", i), Namespace: namespace, NodeName: name, Phase: "Running", Ready: true,
 					Labels: map[string]string{"k8s-app": "cilium"}, Images: []string{"quay.io/cilium/cilium:" + c.env.CiliumVersion}})
 			}
