@@ -20,6 +20,10 @@ func TestValidateSnapshotStatus(t *testing.T) {
 			name: "valid JSON status",
 			output: `{"hash":12345,"revision":42,"totalKey":100,"totalSize":2048}`,
 		},
+		{
+			name: "deprecated etcdctl notice before JSON",
+			output: "Deprecated: Use etcdutl snapshot status instead.\n"+`{"hash":12345,"revision":42,"totalKey":100,"totalSize":2048}`,
+		},
 		{name: "empty output", output: "", wantErr: true},
 		{name: "malformed JSON", output: `{"hash":123`, wantErr: true},
 		{name: "missing hash", output: `{"revision":42,"totalKey":100,"totalSize":2048}`, wantErr: true},
