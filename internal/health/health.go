@@ -119,7 +119,7 @@ func (e *Engine) Preflight(ctx context.Context, facts map[string]Facts) []Result
 	var out []Result
 	out = append(out, e.SystemChecks(facts)...)
 	out = append(out, e.ClusterChecks(ctx)...)
-	out = append(out, e.CNIChecks(ctx)... )
+	out = append(out, e.CNIChecks(ctx)...)
 	return out
 }
 
@@ -128,7 +128,7 @@ func (e *Engine) Postflight(ctx context.Context) []Result {
 	var out []Result
 	out = append(out, e.ClusterChecks(ctx)...)
 	out = append(out, e.NodeVersionChecks(ctx)...)
-	out = append(out, e.CiliumChecks(ctx)...)
+	out = append(out, e.CNIChecks(ctx)...)
 	out = append(out, e.CoreDNSChecks(ctx)...)
 	out = append(out, e.GatewayChecks(ctx)...)
 	out = append(out, e.WorkloadChecks(ctx)...)
