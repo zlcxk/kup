@@ -51,6 +51,9 @@ func (e *Executor) Run(ctx context.Context, cmd executor.Command) (*executor.Res
 		case "snapshot-endpoint-health":
 			return result(cmd, "https://127.0.0.1:2379 is healthy", 0, ""), nil
 		case "snapshot-save":
+			if e.Host.FailEtcdSnapshot {
+				return result(cmd, "", 1, "injected etcdctl snapshot failure"), nil
+			}
 			e.Host.Files[cmd.Meta["path"]] = string(e.Host.snapshotBytes())
 			return result(cmd, "Snapshot saved", 0, ""), nil
 		case "snapshot-status":
