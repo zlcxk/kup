@@ -385,6 +385,14 @@ func (k *Kubectl) ExecInPod(ctx context.Context, namespace, pod string, argv []s
 	return res, nil
 }
 
+// CopyFromPod copies a file from a named container to the machine running kubectl.
+// kubectl cp uses tar inside the container; callers must verify that tar is available.
+func (k *Kubectl) CopyFromPod(ctx context.Context, namespace, pod, container, source, destination string) error {
+	_, err := k.run(ctx, 10*time.Minute, 0, executor.OpKubectl,
+		"cp", "-n", namespace, "-c", container, pod+":"+source, destination)
+	return err
+}
+
 // --- JSON parsing -----------------------------------------------------------
 
 type nodeEntry struct {
