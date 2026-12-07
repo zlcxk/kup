@@ -88,3 +88,23 @@ func TestTransientClassifier(t *testing.T) {
 		})
 	}
 }
+
+func TestPolicyForTimeoutPreservesSingleCommandTimeoutAndBackoff(t *testing.T) {
+	base := Policy{
+		MaxAttempts: 5, InitialDelay: time.Second, MaxDelay: 8 * time.Second,
+		MaxElapsed: 75 * time.Second,
+	}
+	got := PolicyForTimeout(base, 5*time.Minute)
+	if want := 5*time.Minute + 15*time.Second; got.MaxElapsed != want {
+		t.Fatalf("MaxElapsed=%s, want %s", got.MaxElapsed, want)
+	}
+	if got.MaxAttempts != base.MaxAttempts {
+		t.Fatalf("MaxAttempts changed: got %d want %d", got.MaxAttempts, base.MaxAttempts)
+	}
+
+	short := PolicyForTimeout(base, 30*time.Second)
+	if short.MaxElapsed != base.MaxElapsed {
+		t.Fatalf("short command should retain default budget: got %s want %s", short.MaxElapsed, base.MaxElapsed)
+	}
+}
+
