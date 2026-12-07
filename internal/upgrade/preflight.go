@@ -117,7 +117,7 @@ func Collect(ctx context.Context, rt *config.Runtime, target version.Version,
 			return nil, fmt.Errorf("no executor configured for node %s", n.Name)
 		}
 		repoMgr := newRepoManager(ex, n.Name, rt.Config, log)
-		facts, err := probeFacts(ctx, ex, n, rt.Config, repoMgr)
+		facts, err := probeFacts(ctx, ex, n, rt.Config, repoMgr, log)
 		if err != nil {
 			return nil, fmt.Errorf("node %s: %w", n.Name, err)
 		}
@@ -296,7 +296,7 @@ avail=$(df -B1 --output=avail /var/lib/kubelet /var/lib/etcd / 2>/dev/null | tai
 printf 'disk_avail=%s\n' "${avail:-0}"
 `
 
-func probeFacts(ctx context.Context, ex executor.Executor, node config.Node, cfg *config.Config, repoMgr *repository.Manager) (health.Facts, error) {
+func probeFacts(ctx context.Context, ex executor.Executor, node config.Node, cfg *config.Config, repoMgr *repository.Manager, log *slog.Logger) (health.Facts, error) {
 	f := health.Facts{
 		Name:   node.Name,
 		Holds:  map[string]bool{},
