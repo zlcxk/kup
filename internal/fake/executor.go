@@ -44,6 +44,8 @@ func (e *Executor) Run(ctx context.Context, cmd executor.Command) (*executor.Res
 		switch cmd.Meta["purpose"] {
 		case "snapshot-tool-probe":
 			return result(cmd, "etcdctl version: 3.5.16\nAPI version: 3.5\netcdutl version: 3.5.16\nAPI version: 3.5\n", 0, ""), nil
+		case "snapshot-endpoint-health":
+			return result(cmd, "https://127.0.0.1:2379 is healthy", 0, ""), nil
 		case "snapshot-save":
 			e.Host.Files[cmd.Meta["path"]] = string(e.Host.snapshotBytes())
 			return result(cmd, "Snapshot saved", 0, ""), nil
