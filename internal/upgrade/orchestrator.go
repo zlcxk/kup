@@ -65,7 +65,7 @@ func (o *Orchestrator) Run(ctx context.Context) error {
 		_ = o.Mgr.SetStageError(state.StatusInterrupted, err.Error())
 		o.Log.Error("stage interrupted", "error", err)
 		return err
-	case errors.As(err, new(*NeedsAttentionError)):
+	case errors.As(err, new(*NeedsAttentionError)), errors.As(err, new(*etcd.UncertainSnapshotError)):
 		_ = o.Mgr.SetStageError(state.StatusAttention, err.Error())
 		o.Log.Error("stage needs attention", "error", err)
 		return err
