@@ -196,6 +196,8 @@ func (c *NodeContext) waitAPIServer(timeout time.Duration) error {
 			if tag == want {
 				return nil
 			}
+		} else if !retry.IsTransientObservation(err) && !isResourceNotFound(err) {
+			return fmt.Errorf("cannot observe %s while waiting for API server image %s: %w", pod, want, err)
 		}
 		if !time.Now().Before(deadline) {
 			if last == "" {
@@ -228,6 +230,9 @@ func (c *NodeContext) waitNodeReady(timeout time.Duration) (string, error) {
 			}
 		} else {
 			last = "observation error: " + err.Error()
+			if !retry.IsTransientObservation(err) {
+				return last, fmt.Errorf("cannot observe node %s while waiting for Ready: %w", c.Node.Name, err)
+			}
 		}
 		if !time.Now().Before(deadline) {
 			return last, fmt.Errorf("node %s did not become Ready at %s within %s (%s)", c.Node.Name, c.Target, timeout, last)
@@ -238,6 +243,14 @@ func (c *NodeContext) waitNodeReady(timeout time.Duration) (string, error) {
 		case <-time.After(minDuration(5*time.Second, time.Until(deadline))):
 		}
 	}
+}
+
+func isResourceNotFound(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "notfound") || strings.Contains(msg, "not found")
 }
 
 func minDuration(a, b time.Duration) time.Duration {
