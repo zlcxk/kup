@@ -52,10 +52,7 @@ func (m *Manager) PackageVersion(ctx context.Context, pkg string) (string, error
 }
 
 // HoldState reports which of the requested packages are held.
-func (m *Manager) HoldState(ctx context.Context, pkgs []string) (map[string]bool, error) {
-	if err := validatePackages(pkgs); err != nil {
-		return nil, err
-	}
+func (m *Manager) allHolds(ctx context.Context) (map[string]bool, error) {
 	cmd := executor.Command{
 		Op:      executor.OpAptShowHold,
 		Path:    "apt-mark",
@@ -67,13 +64,21 @@ func (m *Manager) HoldState(ctx context.Context, pkgs []string) (map[string]bool
 	if err != nil {
 		return nil, err
 	}
-	if !res.OK() {
-		return nil, fmt.Errorf("apt-mark showhold failed: %s", strings.TrimSpace(res.Stderr))
+	return ParseShowHold(res.Stdout), nil
+}
+
+// HoldState reports which of the requested managed packages are held.
+func (m *Manager) HoldState(ctx context.Context, pkgs []string) (map[string]bool, error) {
+	if err := validatePackages(pkgs); err != nil {
+		return nil, err
 	}
-	held := ParseShowHold(res.Stdout)
+	held, err := m.allHolds(ctx)
+	if err != nil {
+		return nil, err
+	}
 	out := make(map[string]bool, len(pkgs))
 	for _, p := range pkgs {
-		out[p] = held[p]
+		out[p] = isPackageHeld(held, p)
 	}
 	return out, nil
 }
@@ -118,13 +123,13 @@ func (m *Manager) SimulateInstall(ctx context.Context, exact map[string]string) 
 	}
 	sort.Strings(pkgs)
 
-	holds, err := m.HoldState(ctx, pkgs)
+	holds, err := m.allHolds(ctx)
 	if err != nil {
 		return fmt.Errorf("inspect package holds before simulation: %w", err)
 	}
 	hasHeldTarget := false
 	for _, p := range pkgs {
-		if holds[p] {
+		if isPackageHeld(holds, p) {
 			hasHeldTarget = true
 			break
 		}
@@ -143,11 +148,68 @@ func (m *Manager) SimulateInstall(ctx context.Context, exact map[string]string) 
 	}
 	args = append(args, "install", "-y", "--no-install-recommends")
 	args = append(args, specs...)
-	_, err = m.runReadOnly(ctx, executor.OpAptSimulate, m.opts.APTTimeout, "apt-get", args, map[string]string{
+	res, err := m.runReadOnly(ctx, executor.OpAptSimulate, m.opts.APTTimeout, "apt-get", args, map[string]string{
 		"packages": strings.Join(specs, ","),
 		"held":     fmt.Sprintf("%t", hasHeldTarget),
 	})
-	return err
+	if err != nil {
+		return err
+	}
+	approved := make(map[string]bool, len(pkgs))
+	for _, pkg := range pkgs {
+		approved[pkg] = true
+	}
+	for _, changed := range parseSimulationChanges(res.Stdout) {
+		if isPackageHeld(holds, changed) && !isApprovedPackage(approved, changed) {
+			return fmt.Errorf("APT simulation would change held dependency %s outside the explicitly approved target packages (%s); refusing to continue",
+				changed, strings.Join(pkgs, ","))
+		}
+	}
+	return nil
+}
+
+var aptSimulationChangeRE = regexp.MustCompile(`(?m)^\\s*(?:Inst|Remv|Conf)\\s+([^\\s]+)`)
+
+func parseSimulationChanges(output string) []string {
+	matches := aptSimulationChangeRE.FindAllStringSubmatch(output, -1)
+	out := make([]string, 0, len(matches))
+	seen := make(map[string]bool, len(matches))
+	for _, match := range matches {
+		if len(match) < 2 {
+			continue
+		}
+		pkg := strings.TrimSpace(match[1])
+		if pkg == "" || seen[pkg] {
+			continue
+		}
+		seen[pkg] = true
+		out = append(out, pkg)
+	}
+	return out
+}
+
+func isPackageHeld(holds map[string]bool, pkg string) bool {
+	if holds[pkg] {
+		return true
+	}
+	base := strings.SplitN(pkg, ":", 2)[0]
+	if holds[base] {
+		return true
+	}
+	for held := range holds {
+		if strings.SplitN(held, ":", 2)[0] == base {
+			return true
+		}
+	}
+	return false
+}
+
+func isApprovedPackage(approved map[string]bool, pkg string) bool {
+	if approved[pkg] {
+		return true
+	}
+	base := strings.SplitN(pkg, ":", 2)[0]
+	return approved[base]
 }
 
 // Install installs the exact package versions. The package hold state is
