@@ -474,33 +474,51 @@ type podEntry struct {
 	} `json:"status"`
 }
 
+func parsePodEntry(e podEntry) Pod {
+	p := Pod{
+		Name:      e.Metadata.Name,
+		Labels:    e.Metadata.Labels,
+		NodeName:  e.Spec.NodeName,
+		Phase:     e.Status.Phase,
+		Ready:     len(e.Status.ContainerStatuses) > 0,
+	}
+	for _, c := range e.Spec.Containers {
+		p.Images = append(p.Images, c.Image)
+	}
+	for _, cs := range e.Status.ContainerStatuses {
+		if !cs.Ready {
+			p.Ready = false
+		}
+		p.Restarts += cs.RestartCount
+	}
+	return p
+}
+
 func parsePods(data []byte) ([]Pod, error) {
-	var list struct {
+	// "kubectl get pods -o json" returns a PodList, while
+	// "kubectl get pod NAME -o json" returns a single Pod object.
+	// Accept both shapes so named static-pod lookups are parsed correctly.
+	var envelope struct {
+		Kind  string     `json:"kind"`
 		Items []podEntry `json:"items"`
 	}
-	if err := json.Unmarshal(data, &list); err != nil {
+	if err := json.Unmarshal(data, &envelope); err != nil {
 		return nil, fmt.Errorf("parse pods: %w", err)
 	}
-	out := make([]Pod, 0, len(list.Items))
-	for _, e := range list.Items {
-		p := Pod{
-			Name:      e.Metadata.Name,
-			Labels:    e.Metadata.Labels,
-			NodeName:  e.Spec.NodeName,
-			Phase:     e.Status.Phase,
-			Ready:     len(e.Status.ContainerStatuses) > 0,
-			Namespace: "",
+	if envelope.Kind == "PodList" || envelope.Items != nil {
+		out := make([]Pod, 0, len(envelope.Items))
+		for _, e := range envelope.Items {
+			out = append(out, parsePodEntry(e))
 		}
-		for _, c := range e.Spec.Containers {
-			p.Images = append(p.Images, c.Image)
-		}
-		for _, cs := range e.Status.ContainerStatuses {
-			if !cs.Ready {
-				p.Ready = false
-			}
-			p.Restarts += cs.RestartCount
-		}
-		out = append(out, p)
+		return out, nil
 	}
-	return out, nil
+
+	var single podEntry
+	if err := json.Unmarshal(data, &single); err != nil {
+		return nil, fmt.Errorf("parse pod: %w", err)
+	}
+	if single.Metadata.Name == "" {
+		return nil, fmt.Errorf("parse pod: response is neither a Pod nor a PodList")
+	}
+	return []Pod{parsePodEntry(single)}, nil
 }
