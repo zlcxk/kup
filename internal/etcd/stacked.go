@@ -278,6 +278,25 @@ func (s *Stacked) Snapshot(ctx context.Context, destDir, stage string) (*Snapsho
 	if !sameEtcdMinor(etcdctlVersion, member.Version) {
 		return nil, fmt.Errorf("host etcdctl version %s does not match running etcd %s on node %s", etcdctlVersion, member.Version, node)
 	}
+
+	healthScript := `set -eu
+ETCDCTL="$(command -v etcdctl)"
+ETCDCTL_API=3 "$ETCDCTL" --endpoints=https://127.0.0.1:2379 --cacert=` + executor.QuotePOSIX(etcdCAFile) +
+		` --cert=` + executor.QuotePOSIX(etcdCertDir+"/healthcheck-client.crt") +
+		` --key=` + executor.QuotePOSIX(etcdCertDir+"/healthcheck-client.key") +
+		` endpoint health
+`
+	hostHealth, healthErr := ex.Run(ctx, executor.Command{
+		Op: executor.OpEtcdctl, Path: "/bin/sh",
+		Args: []string{"-c", healthScript},
+		Timeout: 30 * time.Second, Meta: map[string]string{"purpose": "snapshot-endpoint-health"},
+	})
+	if healthErr != nil {
+		return nil, fmt.Errorf("check local etcd endpoint on %s: %w", node, healthErr)
+	}
+	if !hostHealth.OK() {
+		return nil, fmt.Errorf("local etcd endpoint on %s is not healthy: %s", node, strings.TrimSpace(hostHealth.Stderr))
+	}
 	statusTool := "etcdutl"
 	if etcdutlVersion != "" {
 		if !sameEtcdMinor(etcdutlVersion, member.Version) {
