@@ -103,7 +103,7 @@ func TestSnapshotFallsBackToEtcdctlStatusOnEtcd35(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Snapshot() with etcdctl 3.5 status fallback failed: %v", err)
 	}
-	if !strings.Contains(got.Tool, "etcdctl-snapshot-status") {
+	if !strings.Contains(got.Tool, "snapshot status fallback") {
 		t.Fatalf("expected etcdctl snapshot status fallback, got tool metadata %q", got.Tool)
 	}
 }
