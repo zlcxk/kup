@@ -678,7 +678,7 @@ func parsePodEntry(e podEntry) Pod {
 	return p
 }
 
-func parsePods(data []byte)func parsePods(data []byte) ([]Pod, error) {
+func parsePods(data []byte) ([]Pod, error) {
 	// kubectl may return a typed Pod/PodList, or a generic Kubernetes List
 	// containing typed Pod items. Validate generic List item kinds strictly.
 	var envelope struct {
