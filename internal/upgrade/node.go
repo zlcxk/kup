@@ -34,6 +34,43 @@ type NodeContext struct {
 	Gate func(*NodeContext) error
 }
 
+// captureOriginalPackageHolds persists the pre-upgrade hold baseline before
+// any package installation. HoldMode=restore must never infer that baseline
+// from a node after a previous install may already have changed it.
+func (c *NodeContext) captureOriginalPackageHolds() error {
+	if c.State.PackageHolds != nil {
+		return nil
+	}
+	packages := c.managedPackages()
+	if c.Cfg.Exec.HoldMode == config.HoldRestore {
+		for _, pkg := range packages {
+			installed, err := c.Repo.PackageVersion(c.Ctx, pkg)
+			if err != nil {
+				return fmt.Errorf("cannot establish pre-upgrade hold baseline: query %s: %w", pkg, err)
+			}
+			if installed != "" && installed == c.Packages[pkg] {
+				return fmt.Errorf("cannot reconstruct original hold state for %s because it is already at target version %s and no baseline was saved; refusing HoldMode=restore", pkg, installed)
+			}
+		}
+	}
+	holds, err := c.Repo.HoldState(c.Ctx, packages)
+	if err != nil {
+		return fmt.Errorf("capture original package holds: %w", err)
+	}
+	if err := c.updateNode(func(n *state.NodeState) {
+		if n.PackageHolds == nil {
+			n.PackageHolds = make(map[string]bool, len(holds))
+			for pkg, held := range holds {
+				n.PackageHolds[pkg] = held
+			}
+		}
+	}); err != nil {
+		return fmt.Errorf("persist original package holds: %w", err)
+	}
+	c.State.PackageHolds = holds
+	return nil
+}
+
 func (c *NodeContext) updateNode(fn func(*state.NodeState)) error {
 	return c.Mgr.Update(func(st *state.StageState) {
 		if n := st.Node(c.Node.Name); n != nil {
