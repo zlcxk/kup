@@ -322,7 +322,7 @@ ETCDCTL_API=3 "$ETCDCTL" --endpoints=https://127.0.0.1:2379 --cacert=` + executo
 	ts := time.Now().UTC()
 	fileName := fmt.Sprintf("kup-etcd-snapshot-%d.db", ts.UnixNano())
 	remotePath := "/var/tmp/" + fileName
-	localName := fmt.Sprintf("etcd-%s-%s.db", sanitizeStage(stage), ts.Format("20060102T150405Z"))
+	localName := fmt.Sprintf("etcd-%s-%s.db", sanitizeStage(stage), ts.Format("20060102T150405.000000000Z"))
 	localPath := filepath.Join(destDir, localName)
 	partialPath := localPath + ".partial"
 
