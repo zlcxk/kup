@@ -111,15 +111,24 @@ func Do(
 
 		out.Attempts = attempt
 		err := fn(runCtx)
+		if parentErr := ctx.Err(); parentErr != nil {
+			out.Elapsed = time.Since(started)
+			return out, parentErr
+		}
+		if budgetErr := runCtx.Err(); budgetErr != nil {
+			out.Elapsed = time.Since(started)
+			if err == nil {
+				last = budgetErr
+			} else {
+				last = err
+			}
+			return out, &ExhaustedError{Operation: operation, Attempts: attempt, Elapsed: out.Elapsed, Last: last}
+		}
 		if err == nil {
 			out.Elapsed = time.Since(started)
 			return out, nil
 		}
 		last = err
-		if parentErr := ctx.Err(); parentErr != nil {
-			out.Elapsed = time.Since(started)
-			return out, parentErr
-		}
 		if !retryable(err) {
 			out.Elapsed = time.Since(started)
 			return out, err
@@ -156,6 +165,9 @@ func Do(
 		case <-runCtx.Done():
 			timer.Stop()
 			out.Elapsed = time.Since(started)
+			if parentErr := ctx.Err(); parentErr != nil {
+				return out, parentErr
+			}
 			return out, &ExhaustedError{Operation: operation, Attempts: attempt, Elapsed: out.Elapsed, Last: err}
 		case <-timer.C:
 		}
@@ -215,7 +227,9 @@ func IsTransientObservation(err error) bool {
 		"gateway timeout",
 		"gatewaytimeout",
 		"internal server error",
+		"internal error occurred",
 		"internalerror",
+		"badgateway",
 		"status code 500",
 		"status code 502",
 		"status code 503",
