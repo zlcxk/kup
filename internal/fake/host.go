@@ -43,8 +43,10 @@ type Host struct {
 	NodeReady             bool
 	Unschedulable         bool
 
-	EtcdMember  bool
-	EtcdHealthy bool
+	EtcdMember        bool
+	EtcdHealthy       bool
+	EtcdctlVersion    string
+	EtcdutlAvailable  bool
 
 	FailOps map[executor.Op]string
 
@@ -78,6 +80,8 @@ func NewHost(name, address, role, baseVersion string) *Host {
 		ServiceActive:         true,
 		NodeReady:             true,
 		FailOps:               map[executor.Op]string{},
+		EtcdctlVersion:        "3.5.16",
+		EtcdutlAvailable:      true,
 	}
 }
 
