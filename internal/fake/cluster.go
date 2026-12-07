@@ -415,10 +415,6 @@ func (c *Cluster) WaitPodPhase(ctx context.Context, namespace, pod, phase string
 	return fmt.Errorf("pod %s/%s not found", namespace, pod)
 }
 
-func (c *Cluster) ExecInPodWithTimeout(ctx context.Context, namespace, pod string, argv []string, timeout time.Duration) (*executor.Result, error) {
-	return c.ExecInPod(ctx, namespace, pod, argv)
-}
-
 func (c *Cluster) ExecInPod(ctx context.Context, namespace, pod string, argv []string) (*executor.Result, error) {
 	joined := strings.Join(argv, " ")
 	switch {
