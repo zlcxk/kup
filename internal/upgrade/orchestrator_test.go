@@ -397,7 +397,7 @@ func TestUnknownDrainStateHalts(t *testing.T) {
 }
 
 func TestSnapshotFailureBlocksBeforeChanges(t *testing.T) {
-	h := newHarness(t, func(env *fake.Env) { env.FailSnapshot = true })
+	h := newHarness(t, func(env *fake.Env) { env.Hosts["cp-1"].FailEtcdSnapshot = true })
 	obs := h.preflight()
 	plan := h.plan(obs)
 	mgr, err := h.run(plan, h.newStage(plan, obs))
