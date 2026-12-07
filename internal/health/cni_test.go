@@ -19,18 +19,43 @@ func TestCNIChecksUseCalicoWhenInstalled(t *testing.T) {
 	engine := New(env.Cluster(), &config.Config{}, version.MustParse("1.34.0"), nil)
 	results := engine.CNIChecks(context.Background())
 
-	statuses := make(map[string]Status, len(results))
+	if len(results) != 1 {
+		t.Fatalf("expected only the active Calico check, got %#v", results)
+	}
+	if results[0].ID != "calico/agent" || results[0].Status != PASS {
+		t.Fatalf("expected Calico agents PASS with no irrelevant CNI rows, got %#v", results)
+	}
+}
+
+func TestCNIChecksUseCiliumWhenInstalled(t *testing.T) {
+	host := fake.NewHost("cp-1", "10.0.0.1", "control-plane", "1.33.13")
+	env := fake.NewEnv(host)
+	env.Cilium = true
+	env.Calico = false
+
+	engine := New(env.Cluster(), &config.Config{}, version.MustParse("1.34.0"), nil)
+	results := engine.CNIChecks(context.Background())
 	for _, result := range results {
-		statuses[result.ID] = result.Status
+		if result.ID == "calico/agent" {
+			t.Fatalf("Calico must not be reported when Cilium is active: %#v", results)
+		}
 	}
-	if statuses["cni/provider"] != PASS {
-		t.Fatalf("CNI provider status = %s, want PASS; results: %#v", statuses["cni/provider"], results)
+	if len(results) == 0 || results[0].ID != "cilium/agent" || results[0].Status != PASS {
+		t.Fatalf("expected Cilium checks only, got %#v", results)
 	}
-	if statuses["cilium/agent"] != SKIPPED {
-		t.Fatalf("Cilium agent status = %s, want SKIPPED; results: %#v", statuses["cilium/agent"], results)
-	}
-	if statuses["calico/agent"] != PASS {
-		t.Fatalf("Calico agent status = %s, want PASS; results: %#v", statuses["calico/agent"], results)
+}
+
+func TestCNIChecksRejectMultipleDetectedProviders(t *testing.T) {
+	host := fake.NewHost("cp-1", "10.0.0.1", "control-plane", "1.33.13")
+	env := fake.NewEnv(host)
+	env.Cilium = true
+	env.Calico = true
+
+	engine := New(env.Cluster(), &config.Config{}, version.MustParse("1.34.0"), nil)
+	results := engine.CNIChecks(context.Background())
+	if len(results) != 1 || results[0].ID != "cni/provider" ||
+		results[0].Status != MANUAL || !results[0].Blocking() {
+		t.Fatalf("multiple detected CNI providers must require manual verification: %#v", results)
 	}
 }
 
