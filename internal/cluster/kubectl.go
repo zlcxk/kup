@@ -363,8 +363,18 @@ func (k *Kubectl) WaitPodPhase(ctx context.Context, namespace, pod, phase string
 }
 
 func (k *Kubectl) ExecInPod(ctx context.Context, namespace, pod string, argv []string) (*executor.Result, error) {
+	return k.ExecInPodWithTimeout(ctx, namespace, pod, argv, 5*time.Minute)
+}
+
+// ExecInPodWithTimeout runs a command in a Pod with an explicit operation
+// timeout. Snapshot operations can legitimately take longer than ordinary
+// diagnostic exec calls.
+func (k *Kubectl) ExecInPodWithTimeout(ctx context.Context, namespace, pod string, argv []string, timeout time.Duration) (*executor.Result, error) {
 	if len(argv) == 0 {
 		return nil, fmt.Errorf("exec: empty argv")
+	}
+	if timeout <= 0 {
+		timeout = 5 * time.Minute
 	}
 	args := append([]string{"exec", "-n", namespace, pod, "--"}, argv...)
 	full := append(k.baseArgs(0), args...)
@@ -372,7 +382,7 @@ func (k *Kubectl) ExecInPod(ctx context.Context, namespace, pod string, argv []s
 		Op:      executor.OpKubectl,
 		Path:    "kubectl",
 		Args:    full,
-		Timeout: 5 * time.Minute,
+		Timeout: timeout,
 		Desc:    "kubectl exec " + namespace + "/" + pod,
 	}
 	res, err := k.exec.Run(ctx, cmd)
