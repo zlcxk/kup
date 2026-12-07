@@ -528,3 +528,38 @@ func TestResumeDoesNotReplayUncertainKubeadmApply(t *testing.T) {
 	}
 }
 
+func TestResumeBlocksMutationLeftRunningByPreviousProcess(t *testing.T) {
+	h := newHarness(t, nil)
+	obs := h.preflight()
+	plan := h.plan(obs)
+	st := h.newStage(plan, obs)
+	store := state.NewStore(h.rt.Config.Paths.StateDir)
+	if err := store.Save(st); err != nil {
+		t.Fatal(err)
+	}
+	mgr := state.NewManager(store, st)
+	if err := mgr.BeginStep("cp-1", state.StepKubeadmInstalled); err != nil {
+		t.Fatal(err)
+	}
+
+	orch := &upgrade.Orchestrator{
+		RT: h.rt, Client: h.env.Cluster(), Etcd: h.checker(), Execs: h.execs,
+		Log: h.log, Mgr: mgr, Plan: plan,
+	}
+	err := orch.Run(context.Background())
+	var attention *upgrade.NeedsAttentionError
+	if !errors.As(err, &attention) {
+		t.Fatalf("expected NeedsAttentionError, got %T: %v", err, err)
+	}
+	if mgr.Stage().Status != state.StatusAttention {
+		t.Fatalf("stage status=%s, want NeedsAttention", mgr.Stage().Status)
+	}
+	step := mgr.Stage().Node("cp-1").Steps[state.StepKubeadmInstalled]
+	if step.Status != state.StepFailed || !strings.Contains(step.Error, executor.RemoteExecutionUncertainPrefix) {
+		t.Fatalf("running mutation was not marked uncertain: %+v", step)
+	}
+	if got := countOps(h.hosts["cp-1"], executor.OpAptInstall); got != 0 {
+		t.Fatalf("kup replayed apt install after stale Running state; calls=%d", got)
+	}
+}
+
