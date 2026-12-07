@@ -136,10 +136,10 @@ func tail(s string, n int) string {
 
 func (c *NodeContext) isFirstControlPlane() bool { return c.Node.IsFirstControlPlane() }
 
-func (c *NodeContext) serviceActive() (bool, error) {
+func (c *NodeContext) serviceActive(ctx context.Context) (bool, error) {
 	command := "systemctl is-active kubelet"
 	var active bool
-	outcome, err := retry.Do(c.Ctx, retry.ObservationPolicy, command, func(ctx context.Context) error {
+	outcome, err := retry.Do(ctx, retry.PolicyForTimeout(retry.ObservationPolicy, 30*time.Second), command, func(ctx context.Context) error {
 		res, runErr := c.runContext(ctx, executor.OpSystemctl, "systemctl", []string{"is-active", "kubelet"}, 30*time.Second, true,
 			map[string]string{"service": "kubelet", "action": "is-active"})
 		if runErr != nil {
