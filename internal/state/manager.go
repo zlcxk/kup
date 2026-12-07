@@ -2,6 +2,7 @@ package state
 
 import (
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 )
@@ -105,6 +106,70 @@ func (m *Manager) InterruptStep(node string, id StepID, message string) error {
 		s.Status, s.EndedAt, s.Error = StepInterrupted, &now, message
 		n.CurrentStep, n.Status, n.LastError = id, NodeInterrupted, message
 	})
+}
+
+// ReconcileStep acknowledges an uncertain operation only after an operator
+// has independently confirmed that the remote process has exited and inspected
+// the actual node state. It resets this step and all later steps so Resume must
+// re-verify their postconditions before making further changes.
+func (m *Manager) ReconcileStep(node string, id StepID, note string) error {
+	note = strings.TrimSpace(note)
+	if note == "" {
+		return fmt.Errorf("a reconciliation note is required")
+	}
+	var reconcileErr error
+	err := m.Update(func(stage *StageState) {
+		n := stage.Node(node)
+		if n == nil {
+			reconcileErr = fmt.Errorf("node %s is missing from upgrade state", node)
+			return
+		}
+		s := n.Steps[id]
+		if s == nil {
+			reconcileErr = fmt.Errorf("step %s has no saved state for node %s", id, node)
+			return
+		}
+		uncertain := strings.Contains(strings.ToLower(s.Error), "remote execution outcome uncertain:")
+		if s.Status != StepRunning && !((s.Status == StepFailed || s.Status == StepInterrupted) && uncertain) {
+			reconcileErr = fmt.Errorf("step %s on %s is %s and is not an unreconciled uncertain operation", id, node, s.Status)
+			return
+		}
+
+		index := len(AllSteps)
+		for i, candidate := range AllSteps {
+			if candidate == id {
+				index = i
+				break
+			}
+		}
+		if index == len(AllSteps) {
+			reconcileErr = fmt.Errorf("unknown step %q", id)
+			return
+		}
+
+		now := time.Now().UTC()
+		for _, later := range AllSteps[index+1:] {
+			n.Steps[later] = &StepState{Status: StepPending}
+		}
+		s.Status = StepPending
+		s.StartedAt = nil
+		s.EndedAt = nil
+		s.Error = ""
+		s.Evidence = "operator reconciled; resume will verify the postcondition"
+		s.ReconciledAt = &now
+		s.ReconciliationNote = note
+		n.CurrentStep = id
+		n.Status = NodePending
+		n.LastError = ""
+		n.EndedAt = nil
+		stage.Status = StatusPaused
+		stage.Phase = "OperatorReconciled"
+		stage.LastError = ""
+	})
+	if err != nil {
+		return err
+	}
+	return reconcileErr
 }
 
 func (m *Manager) SkipStep(node string, id StepID, evidence string) error {
