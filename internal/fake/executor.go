@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 
 	"k8s-upgrade/internal/executor"
@@ -194,7 +195,7 @@ func (e *Executor) FetchFile(ctx context.Context, remotePath, localPath string) 
 	}
 	content, ok := e.Host.Files[remotePath]
 	if !ok {
-		content = string(e.Host.snapshotBytes())
+		return fmt.Errorf("fake: remote snapshot %s does not exist", remotePath)
 	}
 	if err := os.MkdirAll(filepath.Dir(localPath), 0o750); err != nil {
 		return err
