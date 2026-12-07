@@ -29,7 +29,27 @@ func (e *Executor) Run(ctx context.Context, cmd executor.Command) (*executor.Res
 
 	switch cmd.Op {
 	case executor.OpProbe:
+		if cmd.Meta["purpose"] == "snapshot-space" {
+			requiredKB, _ := strconv.ParseInt(cmd.Meta["required_kb"], 10, 64)
+			availableKB := e.Host.DiskAvail / 1024
+			if requiredKB <= 0 || availableKB < requiredKB {
+				return result(cmd, "", 1, fmt.Sprintf("insufficient /var/tmp space: available %dKB, required %dKB", availableKB, requiredKB)), nil
+			}
+			return result(cmd, "snapshot space available", 0, ""), nil
+		}
 		return result(cmd, e.Host.probeOutput(), 0, ""), nil
+
+	case executor.OpEtcdctl:
+		switch cmd.Meta["purpose"] {
+		case "snapshot-tool-probe":
+			return result(cmd, "etcdctl version: 3.5.16\nAPI version: 3.5\netcdutl version: 3.5.16\nAPI version: 3.5\n", 0, ""), nil
+		case "snapshot-save":
+			e.Host.Files[cmd.Meta["path"]] = string(e.Host.snapshotBytes())
+			return result(cmd, "Snapshot saved", 0, ""), nil
+		case "snapshot-status":
+			return result(cmd, `{"hash":12345,"revision":42,"totalKey":10,"totalSize":2048}`, 0, ""), nil
+		}
+		return result(cmd, "", 0, ""), nil
 
 	case executor.OpDpkgQuery:
 		pkg := cmd.Meta["package"]
