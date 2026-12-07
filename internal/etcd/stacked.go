@@ -348,8 +348,14 @@ ETCDCTL_API=3 "$ETCDCTL" --endpoints=https://127.0.0.1:2379 --cacert=` + executo
 		return nil, fmt.Errorf("run etcdctl snapshot save on %s: %w", node, saveErr)
 	}
 	if !saveRes.OK() {
-		_ = removeRemoteFile(ctx, ex, remotePath)
-		return nil, fmt.Errorf("etcdctl snapshot save on %s failed (exit %d): %s", node, saveRes.ExitCode, strings.TrimSpace(saveRes.Stderr))
+		if cleanupErr := removeRemoteFile(ctx, ex, remotePath); cleanupErr != nil {
+			s.log.Warn("failed to remove partial etcd snapshot after snapshot command failure", "node", node, "path", remotePath, "error", cleanupErr)
+		}
+		detail := strings.TrimSpace(saveRes.Stderr)
+		if detail == "" {
+			detail = strings.TrimSpace(saveRes.Stdout)
+		}
+		return nil, fmt.Errorf("etcdctl snapshot save on %s failed (exit %d): %s", node, saveRes.ExitCode, detail)
 	}
 
 	cleaned := false
