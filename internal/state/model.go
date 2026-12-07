@@ -76,6 +76,8 @@ type StepState struct {
 	EndedAt   *time.Time  `json:"endedAt,omitempty"`
 	Error     string      `json:"error,omitempty"`
 	Evidence  string      `json:"evidence,omitempty"`
+	ReconciledAt *time.Time `json:"reconciledAt,omitempty"`
+	ReconciliationNote string `json:"reconciliationNote,omitempty"`
 }
 
 type NodeState struct {
@@ -92,6 +94,9 @@ type NodeState struct {
 	DrainedByTool           bool                 `json:"drainedByTool,omitempty"`
 	KubeletVersion          string               `json:"kubeletVersion,omitempty"`
 	Packages                map[string]string    `json:"packages,omitempty"`
+	// PackageHolds records the pre-upgrade hold state for managed packages.
+	// A nil map means the baseline was not captured; false values are meaningful.
+	PackageHolds            map[string]bool       `json:"packageHolds,omitempty"`
 	LastError               string               `json:"lastError,omitempty"`
 	StartedAt               *time.Time           `json:"startedAt,omitempty"`
 	EndedAt                 *time.Time           `json:"endedAt,omitempty"`
