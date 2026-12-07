@@ -192,6 +192,12 @@ func IsTransientObservation(err error) bool {
 			return false
 		}
 	}
+	// SSH marks a transport timeout/disconnect as uncertain regardless of
+	// command semantics. This classifier is only used by read-only wrappers,
+	// where repeating the observation is safe.
+	if strings.Contains(msg, "remote execution outcome uncertain:") {
+		return true
+	}
 	transient := []string{
 		"tls handshake timeout",
 		"i/o timeout",
@@ -202,13 +208,25 @@ func IsTransientObservation(err error) bool {
 		"http2: client connection lost",
 		"server is currently unable to handle the request",
 		"too many requests",
+		"toomanyrequests",
 		"service unavailable",
+		"serviceunavailable",
 		"bad gateway",
 		"gateway timeout",
-		"context deadline exceeded",
+		"gatewaytimeout",
+		"internal server error",
+		"internalerror",
+		"status code 500",
+		"status code 502",
+		"status code 503",
+		"status code 504",
+		"could not get lock",
+		"unable to acquire the dpkg frontend lock",
+		"resource temporarily unavailable",
 		"temporarily unavailable",
 		"unable to connect to the server",
 		"the connection to the server",
+		"context deadline exceeded",
 		"timed out",
 	}
 	for _, token := range transient {
