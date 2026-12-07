@@ -43,7 +43,11 @@ func (e *Executor) Run(ctx context.Context, cmd executor.Command) (*executor.Res
 	case executor.OpEtcdctl:
 		switch cmd.Meta["purpose"] {
 		case "snapshot-tool-probe":
-			return result(cmd, "etcdctl version: 3.5.16\nAPI version: 3.5\netcdutl version: 3.5.16\nAPI version: 3.5\n", 0, ""), nil
+			out := fmt.Sprintf("etcdctl version: %s\\nAPI version: 3.5\\n", e.Host.EtcdctlVersion)
+			if e.Host.EtcdutlAvailable {
+				out += "etcdutl version: 3.5.16\\nAPI version: 3.5\\n"
+			}
+			return result(cmd, out, 0, ""), nil
 		case "snapshot-endpoint-health":
 			return result(cmd, "https://127.0.0.1:2379 is healthy", 0, ""), nil
 		case "snapshot-save":
