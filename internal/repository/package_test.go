@@ -3,12 +3,14 @@ package repository
 import (
 	"context"
 	"io"
+	"errors"
 	"log/slog"
 	"strings"
 	"testing"
 
 	"k8s-upgrade/internal/executor"
 	"k8s-upgrade/internal/fake"
+	"k8s-upgrade/internal/retry"
 )
 
 func testManager(host *fake.Host) (*Manager, *fake.Executor) {
@@ -116,3 +118,36 @@ func TestInstallRestoreRequiresOriginalHoldBaseline(t *testing.T) {
 		}
 	}
 }
+
+type transientOnceExecutor struct {
+	executor.Executor
+	op    executor.Op
+	calls int
+}
+
+func (e *transientOnceExecutor) Run(ctx context.Context, cmd executor.Command) (*executor.Result, error) {
+	if cmd.Op == e.op {
+		e.calls++
+		if e.calls == 1 {
+			return &executor.Result{Op: cmd.Op, ExitCode: 1, Stderr: "TLS handshake timeout"}, nil
+		}
+	}
+	return e.Executor.Run(ctx, cmd)
+}
+
+func TestReadOnlyPackageVersionRetriesTransientFailure(t *testing.T) {
+	host := fake.NewHost("cp-1", "10.0.0.1", "first-control-plane", "1.33.13")
+	base := &fake.Executor{Host: host}
+	wrapped := &transientOnceExecutor{Executor: base, op: executor.OpDpkgQuery}
+	manager := New(wrapped, host.Name, Options{}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	manager.retryPolicy = retry.Policy{MaxAttempts: 3, InitialDelay: time.Millisecond, MaxDelay: time.Millisecond}
+
+	got, err := manager.PackageVersion(context.Background(), "kubelet")
+	if err != nil {
+		t.Fatalf("PackageVersion: %v", err)
+	}
+	if got != "1.33.13-1.1" || wrapped.calls != 2 {
+		t.Fatalf("version=%q query attempts=%d", got, wrapped.calls)
+	}
+}
+
