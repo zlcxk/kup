@@ -277,6 +277,7 @@ func TestNodeRetriesTransientReadOnlyObservation(t *testing.T) {
 
 func TestNodeDoesNotRetryPermanentObservationError(t *testing.T) {
 	ex := &scriptedKubectlExecutor{
+		fail:   errors.New("permanent"),
 		stderr: "Error from server (Forbidden): nodes is forbidden",
 	}
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
