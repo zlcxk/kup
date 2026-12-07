@@ -40,6 +40,10 @@ type Orchestrator struct {
 	Plan   *Plan
 	// NodeLog returns a logger that mirrors output into a per-node file.
 	NodeLog func(string) *slog.Logger
+
+	// Now and Wait are injectable to make recovery-window tests deterministic.
+	Now  func() time.Time
+	Wait func(context.Context, time.Duration) error
 }
 
 func (o *Orchestrator) Run(ctx context.Context) error {
@@ -413,6 +417,117 @@ func (o *Orchestrator) assertAPIServers(ctx context.Context) error {
 		}
 	}
 	return nil
+}
+
+func (o *Orchestrator) now() time.Time {
+	if o.Now != nil {
+		return o.Now()
+	}
+	return time.Now()
+}
+
+func (o *Orchestrator) sleep(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return nil
+	}
+	if o.Wait != nil {
+		return o.Wait(ctx, d)
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
+// waitForNodeRecovery waits for a continuous healthy window before the next
+// node is touched. Any blocking regression resets the window. It stops rather
+// than proceeding when recovery cannot be observed within the configured limit.
+func (o *Orchestrator) waitForNodeRecovery(ctx context.Context, node, phase string, cooldown time.Duration) error {
+	cfg := o.RT.Config.Cooldown
+	if cooldown < 0 || cfg.RecoveryTimeout <= 0 || cfg.CheckInterval <= 0 {
+		return fmt.Errorf("invalid node recovery policy: cooldown=%s timeout=%s check_interval=%s",
+			cooldown, cfg.RecoveryTimeout, cfg.CheckInterval)
+	}
+	if cooldown > cfg.RecoveryTimeout {
+		return fmt.Errorf("node cooldown %s exceeds recovery timeout %s", cooldown, cfg.RecoveryTimeout)
+	}
+
+	log := o.Log
+	if log == nil {
+		log = slog.Default()
+	}
+	started := o.now()
+	deadline := started.Add(cfg.RecoveryTimeout)
+	var healthySince time.Time
+	lastFailure := "no successful recovery observation"
+
+	log.Info("post-upgrade recovery window started", "node", node, "phase", phase,
+		"cooldown", cooldown, "recovery_timeout", cfg.RecoveryTimeout, "check_interval", cfg.CheckInterval)
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+
+		var failures []string
+		if err := o.verifyEtcdAndAPI(ctx, node, "during recovery after "+phase); err != nil {
+			failures = append(failures, "etcd/API gate: "+err.Error())
+		}
+		engine := health.New(o.Client, o.RT.Config, o.Plan.Target, log)
+		checks := engine.NodeRecoveryChecks(ctx)
+		if o.Mgr != nil {
+			o.recordChecks(checks)
+		}
+		for _, result := range health.BlockingFailures(checks) {
+			failures = append(failures, result.Title+": "+result.Detail)
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+
+		now := o.now()
+		if len(failures) == 0 {
+			if healthySince.IsZero() {
+				healthySince = now
+				log.Info("post-upgrade health recovered; starting stable cooldown",
+					"node", node, "phase", phase, "cooldown", cooldown)
+			}
+			stableFor := now.Sub(healthySince)
+			if stableFor >= cooldown {
+				log.Info("post-upgrade stable cooldown completed", "node", node, "phase", phase,
+					"stable_for", stableFor, "elapsed", now.Sub(started))
+				return nil
+			}
+			lastFailure = ""
+		} else {
+			healthySince = time.Time{}
+			lastFailure = strings.Join(failures, " | ")
+			log.Warn("post-upgrade health is not yet stable; recovery window will restart",
+				"node", node, "phase", phase, "failures", lastFailure)
+		}
+
+		if !now.Before(deadline) {
+			return fmt.Errorf("node %s did not recover within %s after %s: %s",
+				node, cfg.RecoveryTimeout, phase, lastFailure)
+		}
+
+		delay := cfg.CheckInterval
+		if !healthySince.IsZero() {
+			remainingStable := cooldown - now.Sub(healthySince)
+			if remainingStable > 0 && remainingStable < delay {
+				delay = remainingStable
+			}
+		}
+		if remaining := deadline.Sub(now); remaining < delay {
+			delay = remaining
+		}
+		if err := o.sleep(ctx, delay); err != nil {
+			return err
+		}
+	}
 }
 
 func (o *Orchestrator) finalVerify(ctx context.Context, target version.Version) error {

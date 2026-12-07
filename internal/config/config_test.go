@@ -216,3 +216,47 @@ func TestClusterNameMismatch(t *testing.T) {
 		t.Fatal("cluster name mismatch must be rejected")
 	}
 }
+
+
+func TestCooldownDefaultsAndOverrides(t *testing.T) {
+	dir := t.TempDir()
+	inv := writeFile(t, dir, "inventory.yaml", baseInvYAML())
+	env := writeFile(t, dir, ".env", baseEnv())
+	rt, err := Load(env, inv)
+	if err != nil {
+		t.Fatalf("Load defaults: %v", err)
+	}
+	if rt.Config.Cooldown.ControlPlane.String() != "2m0s" ||
+		rt.Config.Cooldown.Worker.String() != "5m0s" ||
+		rt.Config.Cooldown.RecoveryTimeout.String() != "20m0s" ||
+		rt.Config.Cooldown.CheckInterval.String() != "15s" {
+		t.Fatalf("unexpected cooldown defaults: %+v", rt.Config.Cooldown)
+	}
+
+	env = writeFile(t, dir, ".env-override", baseEnv()+`CONTROL_PLANE_COOLDOWN=45s
+WORKER_COOLDOWN=4m
+NODE_RECOVERY_TIMEOUT=10m
+NODE_RECOVERY_CHECK_INTERVAL=10s
+`)
+	rt, err = Load(env, inv)
+	if err != nil {
+		t.Fatalf("Load overrides: %v", err)
+	}
+	if rt.Config.Cooldown.ControlPlane.String() != "45s" ||
+		rt.Config.Cooldown.Worker.String() != "4m0s" ||
+		rt.Config.Cooldown.RecoveryTimeout.String() != "10m0s" ||
+		rt.Config.Cooldown.CheckInterval.String() != "10s" {
+		t.Fatalf("unexpected cooldown overrides: %+v", rt.Config.Cooldown)
+	}
+}
+
+func TestCooldownPolicyValidation(t *testing.T) {
+	dir := t.TempDir()
+	inv := writeFile(t, dir, "inventory.yaml", baseInvYAML())
+	env := writeFile(t, dir, ".env", baseEnv()+`WORKER_COOLDOWN=30m
+NODE_RECOVERY_TIMEOUT=20m
+`)
+	if _, err := Load(env, inv); err == nil || !strings.Contains(err.Error(), "NODE_RECOVERY_TIMEOUT") {
+		t.Fatalf("recovery timeout shorter than cooldown must be rejected, got %v", err)
+	}
+}

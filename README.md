@@ -145,11 +145,11 @@ Master-2..n：kubeadm upgrade node
   ↓
 断言所有 kube-apiserver 均为目标版本 + etcd/readyz 健康
   ↓
-逐个 Master：drain → 升级 kubelet/kubectl → 重启 → Ready → 健康门禁 → uncordon
+逐个 Master：drain → 升级 kubelet/kubectl → 重启 → Ready → 健康门禁 → uncordon → 连续健康观察窗口
   ↓
-逐个 Worker：安装 kubeadm → kubeadm upgrade node → drain → 升级 kubelet/kubectl → 重启 → Ready → 健康门禁 → uncordon
+逐个 Worker：安装 kubeadm → kubeadm upgrade node → drain → 升级 kubelet/kubectl → 重启 → Ready → 健康门禁 → uncordon → 更长的连续健康观察窗口
   ↓
-全局验收（API、节点、Cilium、CoreDNS、Gateway、工作负载、可选 DNS 探针）
+全局验收（API、节点、CNI、CoreDNS、Gateway、工作负载、可选 DNS 探针）
   ↓
 报告
 ```
@@ -159,7 +159,10 @@ Master-2..n：kubeadm upgrade node
 - 只有第一个 Control Plane 执行 `kubeadm upgrade apply`。
 - 所有 apiserver 升级完成前不升级 kubelet（符合 Version Skew Policy）。
 - 同一时刻只有一个 Master 处于升级状态；同一时刻只有一个 etcd 成员被操作。
-- Worker 严格串行，上一台通过全部验收后才开始下一台。
+- Worker 严格串行，上一台通过全部验收和连续健康观察窗口后才开始下一台。
+- 每台控制面节点操作后默认要求 2 分钟持续健康；每台 Worker drain/驱逐 Pod 后默认要求 5 分钟持续健康。
+- 稳定窗口每 15 秒复查一次 API Server、etcd、Node Ready、CNI Agent、CoreDNS 和配置的 `HEALTH_NAMESPACES` 工作负载；任一阻断检查回退都会重置稳定窗口。
+- 健康状态无法在 `NODE_RECOVERY_TIMEOUT` 内恢复时，阶段停止，不会继续操作下一台节点。默认恢复上限为 20 分钟。
 - 原本就处于 `SchedulingDisabled` 的节点不会被 uncordon。
 
 ---
@@ -256,6 +259,10 @@ make demo   # 运行模拟升级，写入 examples/demo/
 | `ETCD_SNAPSHOT_METHOD` | `auto` / `helper-pod` / `host-etcdctl` |
 | `K8S_HOLD_MODE` | `enforce`（默认）或 `restore` |
 | `DRAIN_DELETE_EMPTYDIR_DATA` | 默认 false，EmptyDir 数据不会被删除 |
+| `CONTROL_PLANE_COOLDOWN` | 控制面节点升级后的持续健康窗口，默认 2m |
+| `WORKER_COOLDOWN` | Worker 驱逐 Pod 后的持续健康窗口，默认 5m |
+| `NODE_RECOVERY_TIMEOUT` | 等待集群/工作负载恢复的上限，默认 20m |
+| `NODE_RECOVERY_CHECK_INTERVAL` | 恢复检查间隔，默认 15s |
 | `DNS_PROBE_IMAGE` | 未配置时 DNS 检查为 `NOT_CHECKED` |
 | `HEALTH_NAMESPACES` | 升级后检查的监控/日志命名空间 |
 

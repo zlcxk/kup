@@ -2,34 +2,11 @@ package health
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"strings"
 
 	"k8s-upgrade/internal/cluster"
 )
-
-type podList struct {
-	Items []struct {
-		Metadata struct {
-			Name      string            `json:"name"`
-			Namespace string            `json:"namespace"`
-			Labels    map[string]string `json:"labels"`
-		} `json:"metadata"`
-		Spec struct {
-			NodeName   string `json:"nodeName"`
-			Containers []struct {
-				Image string `json:"image"`
-			} `json:"containers"`
-		} `json:"spec"`
-		Status struct {
-			Phase             string `json:"phase"`
-			ContainerStatuses []struct {
-				Ready bool `json:"ready"`
-			} `json:"containerStatuses"`
-		} `json:"status"`
-	} `json:"items"`
-}
 
 // CNIChecks detects the installed CNI before running provider-specific checks.
 // It deliberately fails closed when the provider cannot be identified: an
@@ -77,28 +54,9 @@ func (e *Engine) allPods(ctx context.Context) ([]cluster.Pod, error) {
 	if err != nil {
 		return nil, err
 	}
-	var list podList
-	if err := json.Unmarshal(data, &list); err != nil {
+	pods, err := cluster.ParsePods(data)
+	if err != nil {
 		return nil, fmt.Errorf("parse all-namespaces pod list: %w", err)
-	}
-
-	pods := make([]cluster.Pod, 0, len(list.Items))
-	for _, item := range list.Items {
-		p := cluster.Pod{
-			Name: item.Metadata.Name, Namespace: item.Metadata.Namespace,
-			Labels: item.Metadata.Labels, NodeName: item.Spec.NodeName, Phase: item.Status.Phase,
-			Ready: len(item.Status.ContainerStatuses) > 0,
-		}
-		for _, status := range item.Status.ContainerStatuses {
-			if !status.Ready {
-				p.Ready = false
-				break
-			}
-		}
-		for _, container := range item.Spec.Containers {
-			p.Images = append(p.Images, container.Image)
-		}
-		pods = append(pods, p)
 	}
 	return pods, nil
 }
@@ -156,35 +114,84 @@ func checkCalicoAgents(agents []cluster.Pod, nodes []cluster.Node) Result {
 			readyNodes[node.Name] = true
 		}
 	}
-
-	seenNodes := make(map[string]bool)
-	var notReady, missing []string
-	for _, agent := range agents {
-		if !agent.Ready {
-			notReady = append(notReady, agent.Namespace+"/"+agent.Name)
-		}
-		if agent.NodeName != "" {
-			seenNodes[agent.NodeName] = true
-		}
-	}
-	for node := range readyNodes {
-		if !seenNodes[node] {
-			missing = append(missing, node)
-		}
-	}
 	if len(readyNodes) == 0 {
 		return Result{ID: "calico/agent", Title: "Calico agents", Status: NOT_CHECKED,
 			Severity: SeverityBlocking, Detail: "no Ready Kubernetes nodes available for Calico coverage validation"}
 	}
+
+	activeByNode := make(map[string][]cluster.Pod)
+	ignored := 0
+	for _, agent := range agents {
+		if isPodInactive(agent) {
+			ignored++
+			continue
+		}
+		if readyNodes[agent.NodeName] {
+			activeByNode[agent.NodeName] = append(activeByNode[agent.NodeName], agent)
+		}
+	}
+
+	var notReady, missing []string
+	readyAgentCount := 0
+	coveredNodes := 0
+	for nodeName := range readyNodes {
+		nodeAgents := activeByNode[nodeName]
+		if len(nodeAgents) == 0 {
+			missing = append(missing, nodeName)
+			continue
+		}
+		nodeCovered := false
+		for _, agent := range nodeAgents {
+			if agent.Phase == "Running" && agent.Ready {
+				nodeCovered = true
+				readyAgentCount++
+			}
+		}
+		if nodeCovered {
+			coveredNodes++
+			continue
+		}
+		for _, agent := range nodeAgents {
+			notReady = append(notReady, podReadinessDetail(agent))
+		}
+	}
 	if len(notReady) > 0 || len(missing) > 0 {
-		detail := fmt.Sprintf("%d calico-node pods found; not ready: %s; Ready nodes without an agent: %s",
+		detail := fmt.Sprintf("%d calico-node pods found; not ready on Ready nodes: %s; Ready nodes without an active agent: %s",
 			len(agents), joinOrNone(notReady), joinOrNone(missing))
+		if ignored > 0 {
+			detail += fmt.Sprintf("; ignored %d terminating/terminal pod(s)", ignored)
+		}
 		return Result{ID: "calico/agent", Title: "Calico agents", Status: FAIL,
 			Severity: SeverityBlocking, Detail: detail}
 	}
-	return Result{ID: "calico/agent", Title: "Calico agents", Status: PASS,
-		Detail: fmt.Sprintf("%d calico-node pods ready across %d/%d Ready nodes",
-			len(agents), len(seenNodes), len(readyNodes))}
+
+	detail := fmt.Sprintf("%d Ready Calico agent pod(s) cover %d/%d Ready nodes",
+		readyAgentCount, coveredNodes, len(readyNodes))
+	if ignored > 0 {
+		detail += fmt.Sprintf("; ignored %d terminating/terminal old pod(s)", ignored)
+	}
+	return Result{ID: "calico/agent", Title: "Calico agents", Status: PASS, Detail: detail}
+}
+
+func isPodInactive(p cluster.Pod) bool {
+	return p.Deleting || p.Phase == "Succeeded" || p.Phase == "Failed"
+}
+
+func podReadinessDetail(p cluster.Pod) string {
+	parts := []string{p.Namespace + "/" + p.Name}
+	if p.NodeName != "" {
+		parts = append(parts, "node="+p.NodeName)
+	}
+	if p.Phase != "" {
+		parts = append(parts, "phase="+p.Phase)
+	}
+	if p.Deleting {
+		parts = append(parts, "deleting=true")
+	}
+	if len(p.ContainerIssues) > 0 {
+		parts = append(parts, "reason="+strings.Join(p.ContainerIssues, " | "))
+	}
+	return strings.Join(parts, " ")
 }
 
 func joinOrNone(values []string) string {

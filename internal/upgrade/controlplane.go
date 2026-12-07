@@ -17,8 +17,8 @@ func (o *Orchestrator) runControlPlanePhaseA(ctx context.Context) error {
 		if err := o.runNode(ctx, n, ControlPlaneSteps()); err != nil {
 			return err
 		}
-		if err := o.verifyEtcdAndAPI(ctx, n.Name, "after upgrading "+n.Name); err != nil {
-			return err
+		if err := o.waitForNodeRecovery(ctx, n.Name, "control-plane API upgrade", o.RT.Config.Cooldown.ControlPlane); err != nil {
+			return fmt.Errorf("post-upgrade recovery after control-plane API upgrade on %s: %w", n.Name, err)
 		}
 	}
 	return nil
@@ -31,8 +31,8 @@ func (o *Orchestrator) runControlPlanePhaseB(ctx context.Context) error {
 		if err := o.runNode(ctx, n, KubeletSteps()); err != nil {
 			return err
 		}
-		if err := o.verifyEtcdAndAPI(ctx, n.Name, "after kubelet upgrade of "+n.Name); err != nil {
-			return err
+		if err := o.waitForNodeRecovery(ctx, n.Name, "control-plane kubelet upgrade and drain", o.RT.Config.Cooldown.ControlPlane); err != nil {
+			return fmt.Errorf("post-upgrade recovery after control-plane kubelet upgrade on %s: %w", n.Name, err)
 		}
 	}
 	return nil

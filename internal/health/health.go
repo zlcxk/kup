@@ -136,6 +136,19 @@ func (e *Engine) Postflight(ctx context.Context) []Result {
 	return out
 }
 
+// NodeRecoveryChecks validates the cluster after a single node operation.
+// It intentionally omits all-node target-version checks because the remaining
+// nodes may not have been upgraded yet.
+func (e *Engine) NodeRecoveryChecks(ctx context.Context) []Result {
+	var out []Result
+	out = append(out, e.ClusterChecks(ctx)...)
+	out = append(out, e.CNIChecks(ctx)...)
+	out = append(out, e.CoreDNSChecks(ctx)...)
+	out = append(out, e.GatewayChecks(ctx)...)
+	out = append(out, e.WorkloadRecoveryChecks(ctx)...)
+	return out
+}
+
 func ctxTimeout(parent context.Context, d time.Duration) (context.Context, context.CancelFunc) {
 	return context.WithTimeout(parent, d)
 }

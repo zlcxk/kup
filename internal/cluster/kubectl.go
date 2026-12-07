@@ -547,8 +547,10 @@ func parseNodes(data []byte) ([]Node, error) {
 
 type podEntry struct {
 	Metadata struct {
-		Name   string            `json:"name"`
-		Labels map[string]string `json:"labels"`
+		Name              string            `json:"name"`
+		Namespace         string            `json:"namespace"`
+		DeletionTimestamp string            `json:"deletionTimestamp"`
+		Labels            map[string]string `json:"labels"`
 	} `json:"metadata"`
 	Spec struct {
 		NodeName   string `json:"nodeName"`
@@ -557,35 +559,126 @@ type podEntry struct {
 		} `json:"containers"`
 	} `json:"spec"`
 	Status struct {
-		Phase             string `json:"phase"`
+		Phase      string `json:"phase"`
+		Reason     string `json:"reason"`
+		Message    string `json:"message"`
+		Conditions []struct {
+			Type    string `json:"type"`
+			Status  string `json:"status"`
+			Reason  string `json:"reason"`
+			Message string `json:"message"`
+		} `json:"conditions"`
 		ContainerStatuses []struct {
-			Ready        bool `json:"ready"`
-			RestartCount int  `json:"restartCount"`
+			Name         string `json:"name"`
+			Ready        bool   `json:"ready"`
+			RestartCount int    `json:"restartCount"`
+			State struct {
+				Waiting *struct {
+					Reason  string `json:"reason"`
+					Message string `json:"message"`
+				} `json:"waiting"`
+				Terminated *struct {
+					Reason   string `json:"reason"`
+					Message  string `json:"message"`
+					ExitCode int    `json:"exitCode"`
+				} `json:"terminated"`
+			} `json:"state"`
+			LastState struct {
+				Terminated *struct {
+					Reason   string `json:"reason"`
+					Message  string `json:"message"`
+					ExitCode int    `json:"exitCode"`
+				} `json:"terminated"`
+			} `json:"lastState"`
 		} `json:"containerStatuses"`
 	} `json:"status"`
 }
 
 func parsePodEntry(e podEntry) Pod {
 	p := Pod{
-		Name:      e.Metadata.Name,
-		Labels:    e.Metadata.Labels,
-		NodeName:  e.Spec.NodeName,
-		Phase:     e.Status.Phase,
-		Ready:     len(e.Status.ContainerStatuses) > 0,
+		Name:              e.Metadata.Name,
+		Namespace:         e.Metadata.Namespace,
+		Labels:            e.Metadata.Labels,
+		NodeName:          e.Spec.NodeName,
+		Phase:             e.Status.Phase,
+		DeletionTimestamp: strings.TrimSpace(e.Metadata.DeletionTimestamp),
+		Deleting:          strings.TrimSpace(e.Metadata.DeletionTimestamp) != "",
 	}
 	for _, c := range e.Spec.Containers {
 		p.Images = append(p.Images, c.Image)
 	}
-	for _, cs := range e.Status.ContainerStatuses {
-		if !cs.Ready {
-			p.Ready = false
+
+	readyConditionFound := false
+	for _, condition := range e.Status.Conditions {
+		if condition.Type != "Ready" {
+			continue
 		}
+		readyConditionFound = true
+		p.Ready = strings.EqualFold(condition.Status, "True")
+		if !p.Ready {
+			detail := strings.TrimSpace(strings.TrimSpace(condition.Reason) + " " + strings.TrimSpace(condition.Message))
+			if detail != "" {
+				p.ContainerIssues = append(p.ContainerIssues, "PodReady: "+detail)
+			}
+		}
+		break
+	}
+
+	if !readyConditionFound {
+		p.Ready = len(e.Status.ContainerStatuses) > 0
+	}
+	for _, cs := range e.Status.ContainerStatuses {
 		p.Restarts += cs.RestartCount
+		if cs.Ready {
+			continue
+		}
+		p.Ready = false
+		name := strings.TrimSpace(cs.Name)
+		if name == "" {
+			name = "container"
+		}
+		detail := "not ready"
+		switch {
+		case cs.State.Waiting != nil:
+			waiting := cs.State.Waiting
+			detail = "waiting"
+			if waiting.Reason != "" {
+				detail += ": " + waiting.Reason
+			}
+			if waiting.Message != "" {
+				detail += ": " + waiting.Message
+			}
+		case cs.State.Terminated != nil:
+			terminated := cs.State.Terminated
+			detail = fmt.Sprintf("terminated: exitCode=%d", terminated.ExitCode)
+			if terminated.Reason != "" {
+				detail += " reason=" + terminated.Reason
+			}
+			if terminated.Message != "" {
+				detail += " message=" + terminated.Message
+			}
+		case cs.LastState.Terminated != nil:
+			last := cs.LastState.Terminated
+			detail = fmt.Sprintf("last termination: exitCode=%d", last.ExitCode)
+			if last.Reason != "" {
+				detail += " reason=" + last.Reason
+			}
+			if last.Message != "" {
+				detail += " message=" + last.Message
+			}
+		}
+		p.ContainerIssues = append(p.ContainerIssues, name+": "+detail)
+	}
+	if !p.Ready && len(p.ContainerIssues) == 0 {
+		detail := strings.TrimSpace(strings.TrimSpace(e.Status.Reason) + " " + strings.TrimSpace(e.Status.Message))
+		if detail != "" {
+			p.ContainerIssues = append(p.ContainerIssues, detail)
+		}
 	}
 	return p
 }
 
-func parsePods(data []byte) ([]Pod, error) {
+func parsePods(data []byte)func parsePods(data []byte) ([]Pod, error) {
 	// kubectl may return a typed Pod/PodList, or a generic Kubernetes List
 	// containing typed Pod items. Validate generic List item kinds strictly.
 	var envelope struct {
@@ -634,4 +727,11 @@ func parsePods(data []byte) ([]Pod, error) {
 	default:
 		return nil, fmt.Errorf("parse pods: response kind %q is neither Pod, PodList nor List", envelope.Kind)
 	}
+}
+
+
+// ParsePods parses a Kubernetes Pod or PodList response and retains lifecycle
+// and readiness details needed by post-upgrade health checks.
+func ParsePods(data []byte) ([]Pod, error) {
+	return parsePods(data)
 }

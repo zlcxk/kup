@@ -29,6 +29,9 @@ func (e *Engine) ciliumChecks(ctx context.Context, pods []cluster.Pod) []Result 
 	var agentPods []cluster.Pod
 	var operatorPods []cluster.Pod
 	for _, p := range pods {
+		if isPodInactive(p) {
+			continue
+		}
 		if p.Labels["k8s-app"] == "cilium" || p.Labels["app.kubernetes.io/name"] == "cilium" {
 			agentPods = append(agentPods, p)
 		}

@@ -290,7 +290,7 @@ func (c *Cluster) allPodsJSON() ([]byte, error) {
 			})
 		}
 	}
-	return json.Marshal(map[string]any{"items": items})
+	return json.Marshal(map[string]any{"apiVersion": "v1", "kind": "PodList", "items": items})
 }
 
 func (c *Cluster) Drain(ctx context.Context, node string, opts cluster.DrainOptions) error {

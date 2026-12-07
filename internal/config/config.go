@@ -42,14 +42,22 @@ const (
 )
 
 type Config struct {
-	Cluster ClusterConfig
-	SSH     SSHConfig
-	Repo    RepoConfig
-	Etcd    EtcdConfig
-	Drain   DrainConfig
-	Worker  WorkerConfig
-	Exec    ExecConfig
-	Paths   PathsConfig
+	Cluster  ClusterConfig
+	SSH      SSHConfig
+	Repo     RepoConfig
+	Etcd     EtcdConfig
+	Drain    DrainConfig
+	Worker   WorkerConfig
+	Cooldown CooldownConfig
+	Exec     ExecConfig
+	Paths    PathsConfig
+}
+
+type CooldownConfig struct {
+	ControlPlane    time.Duration
+	Worker          time.Duration
+	RecoveryTimeout time.Duration
+	CheckInterval   time.Duration
 }
 
 type ClusterConfig struct {

@@ -72,6 +72,39 @@ func TestParsePodsAcceptsPodAndPodList(t *testing.T) {
 	}
 }
 
+func TestParsePodsCapturesDeletionAndContainerReadinessReason(t *testing.T) {
+	data := []byte(`{
+		"apiVersion":"v1",
+		"kind":"Pod",
+		"metadata":{"name":"calico-node-old","namespace":"calico-system","deletionTimestamp":"2026-12-07T09:00:00Z"},
+		"spec":{"nodeName":"worker-1","containers":[{"image":"docker.io/calico/node:v3.29.0"}]},
+		"status":{
+			"phase":"Running",
+			"conditions":[{"type":"Ready","status":"False","reason":"ContainersNotReady","message":"containers with unready status: [calico-node]"}],
+			"containerStatuses":[{"name":"calico-node","ready":false,"restartCount":3,
+				"state":{"waiting":{"reason":"CrashLoopBackOff","message":"back-off restarting failed container"}}}]
+		}
+	}`)
+	pods, err := ParsePods(data)
+	if err != nil {
+		t.Fatalf("ParsePods: %v", err)
+	}
+	if len(pods) != 1 {
+		t.Fatalf("got %d Pods, want 1", len(pods))
+	}
+	pod := pods[0]
+	if !pod.Deleting || pod.DeletionTimestamp == "" {
+		t.Fatalf("deletion lifecycle was not captured: %+v", pod)
+	}
+	if pod.Ready || pod.Restarts != 3 {
+		t.Fatalf("readiness/restart state not parsed: %+v", pod)
+	}
+	joined := strings.Join(pod.ContainerIssues, " ")
+	if !strings.Contains(joined, "CrashLoopBackOff") || !strings.Contains(joined, "back-off restarting") {
+		t.Fatalf("container failure detail was not preserved: %v", pod.ContainerIssues)
+	}
+}
+
 func TestParsePodsRejectsUnknownObject(t *testing.T) {
 	if _, err := parsePods([]byte(`{"kind":"Node","metadata":{"name":"master01"}}`)); err == nil {
 		t.Fatal("expected non-Pod object to be rejected")

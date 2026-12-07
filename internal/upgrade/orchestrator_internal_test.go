@@ -11,6 +11,7 @@ import (
 	"k8s-upgrade/internal/etcd"
 	"k8s-upgrade/internal/executor"
 	"k8s-upgrade/internal/fake"
+	"k8s-upgrade/internal/version"
 )
 
 func TestGateForNodeBlocksUnhealthyTargetMemberWhenAllHealthyDisabled(t *testing.T) {
@@ -54,5 +55,67 @@ func TestGateForNodeBlocksUnhealthyTargetMemberWhenAllHealthyDisabled(t *testing
 	}
 	if !strings.Contains(err.Error(), "cp-2") || !strings.Contains(strings.ToLower(err.Error()), "unhealthy") {
 		t.Fatalf("unexpected gate error: %v", err)
+	}
+}
+
+
+func TestWaitForNodeRecoveryRequiresContinuousHealthyCooldown(t *testing.T) {
+	host := fake.NewHost("cp-1", "10.0.0.11", "first-control-plane", "1.33.13")
+	env := fake.NewEnv(host)
+	env.FailReadyZ = true
+
+	rt := &config.Runtime{Config: &config.Config{
+		Cooldown: config.CooldownConfig{
+			Worker: 30 * time.Second, RecoveryTimeout: 2 * time.Minute, CheckInterval: 15 * time.Second,
+		},
+		Exec: config.ExecConfig{HealthNamespaces: []string{"monitoring"}},
+	}}
+	start := time.Date(2026, 12, 7, 0, 0, 0, 0, time.UTC)
+	clock := start
+	var waited time.Duration
+	orch := &Orchestrator{
+		RT: rt, Client: env.Cluster(), Plan: &Plan{Target: version.MustParse("1.34.13")},
+		Now: func() time.Time { return clock },
+		Wait: func(ctx context.Context, d time.Duration) error {
+			waited += d
+			clock = clock.Add(d)
+			if waited >= 30*time.Second {
+				env.FailReadyZ = false
+			}
+			return ctx.Err()
+		},
+	}
+
+	if err := orch.waitForNodeRecovery(context.Background(), "cp-1", "test worker eviction", 30*time.Second); err != nil {
+		t.Fatalf("waitForNodeRecovery: %v", err)
+	}
+	if waited != 60*time.Second {
+		t.Fatalf("waited %s; want 30s recovery + 30s continuous healthy cooldown", waited)
+	}
+}
+
+func TestWaitForNodeRecoveryStopsWhenRecoveryTimeoutExpires(t *testing.T) {
+	host := fake.NewHost("cp-1", "10.0.0.11", "first-control-plane", "1.33.13")
+	env := fake.NewEnv(host)
+	env.FailReadyZ = true
+
+	rt := &config.Runtime{Config: &config.Config{
+		Cooldown: config.CooldownConfig{
+			Worker: 30 * time.Second, RecoveryTimeout: 30 * time.Second, CheckInterval: 15 * time.Second,
+		},
+		Exec: config.ExecConfig{HealthNamespaces: []string{"monitoring"}},
+	}}
+	clock := time.Date(2026, 12, 7, 0, 0, 0, 0, time.UTC)
+	orch := &Orchestrator{
+		RT: rt, Client: env.Cluster(), Plan: &Plan{Target: version.MustParse("1.34.13")},
+		Now: func() time.Time { return clock },
+		Wait: func(ctx context.Context, d time.Duration) error {
+			clock = clock.Add(d)
+			return ctx.Err()
+		},
+	}
+	err := orch.waitForNodeRecovery(context.Background(), "cp-1", "test worker eviction", 30*time.Second)
+	if err == nil || !strings.Contains(err.Error(), "did not recover within") {
+		t.Fatalf("expected bounded recovery timeout, got %v", err)
 	}
 }
