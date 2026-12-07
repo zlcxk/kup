@@ -2,6 +2,7 @@ package upgrade
 
 import (
 	"context"
+	"fmt"
 )
 
 // runWorkers upgrades workers strictly one at a time. Each worker must pass
