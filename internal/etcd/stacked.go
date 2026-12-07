@@ -354,6 +354,12 @@ func localFileInfo(path string) (string, int64, error) {
 }
 
 func sanitizeStage(stage string) string {
-	repl := strings.NewReplacer(" -> ", "-", " ", "_", ".", "_")
-	return repl.Replace(stage)
+	// Stage names are used in local filenames; keep only portable filename
+	// characters and prevent separators or dot-dot path components.
+	name := regexp.MustCompile(`[^A-Za-z0-9_-]+`).ReplaceAllString(stage, "_")
+	name = strings.Trim(name, "_-")
+	if name == "" {
+		return "stage"
+	}
+	return name
 }
