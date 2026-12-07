@@ -28,6 +28,37 @@ var ObservationPolicy = Policy{
 	MaxElapsed:   75 * time.Second,
 }
 
+// PolicyForTimeout expands the retry budget so a single command may use
+// its configured timeout, while retaining a bounded backoff window. It does
+// not multiply the command timeout by the number of attempts.
+func PolicyForTimeout(base Policy, commandTimeout time.Duration) Policy {
+	if commandTimeout <= 0 {
+		return base
+	}
+	if base.MaxAttempts <= 0 {
+		base.MaxAttempts = 1
+	}
+	delayBudget := time.Duration(0)
+	delay := base.InitialDelay
+	for attempt := 1; attempt < base.MaxAttempts; attempt++ {
+		if delay > 0 {
+			delayBudget += delay
+		}
+		if delay < base.MaxDelay {
+			if delay > base.MaxDelay/2 {
+				delay = base.MaxDelay
+			} else {
+				delay *= 2
+			}
+		}
+	}
+	minimum := commandTimeout + delayBudget
+	if base.MaxElapsed < minimum {
+		base.MaxElapsed = minimum
+	}
+	return base
+}
+
 // Outcome describes how a retry operation completed.
 type Outcome struct {
 	Attempts int
