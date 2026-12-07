@@ -40,6 +40,12 @@ func RenderMarkdown(r *Report) string {
 		fmt.Fprintf(&b, "| (none) | | | |\n")
 	}
 
+	if hasStepTimeline(r.ControlPlane, r.Workers) {
+		fmt.Fprintf(&b, "\\n## Step Timeline\\n\\n")
+		renderNodeSteps(&b, r.ControlPlane)
+		renderNodeSteps(&b, r.Workers)
+	}
+
 	if len(r.Checks) > 0 {
 		fmt.Fprintf(&b, "\n## Health Checks\n\n")
 		fmt.Fprintf(&b, "| Check | Status | Detail |\n")
@@ -67,6 +73,58 @@ func RenderMarkdown(r *Report) string {
 
 	fmt.Fprintf(&b, "\n## Result\n\n%s\n", r.Result)
 	return b.String()
+}
+
+
+func hasStepTimeline(groups ...[]NodeReport) bool {
+	for _, group := range groups {
+		for _, node := range group {
+			if len(node.Steps) > 0 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func renderNodeSteps(b *strings.Builder, nodes []NodeReport) {
+	for _, node := range nodes {
+		if len(node.Steps) == 0 {
+			continue
+		}
+		fmt.Fprintf(b, "### %s (%s)\\n\\n", mdEscape(node.Name), mdEscape(node.Role))
+		fmt.Fprintf(b, "| Step | Status | Started | Ended | Evidence / Error | Reconciliation |\\n")
+		fmt.Fprintf(b, "|---|---|---|---|---|---|\\n")
+		for _, step := range node.Steps {
+			started := formatTime(step.StartedAt)
+			ended := formatTime(step.EndedAt)
+			evidence := step.Evidence
+			if step.Error != "" {
+				if evidence != "" {
+					evidence += "; "
+				}
+				evidence += "error: " + step.Error
+			}
+			reconciliation := ""
+			if step.ReconciledAt != nil {
+				reconciliation = step.ReconciledAt.Format(time.RFC3339)
+				if step.ReconciliationNote != "" {
+					reconciliation += " — " + step.ReconciliationNote
+				}
+			}
+			fmt.Fprintf(b, "| %s | %s | %s | %s | %s | %s |\\n",
+				mdEscape(step.ID), mdEscape(step.Status), mdEscape(started), mdEscape(ended),
+				mdEscape(truncate(evidence, 180)), mdEscape(truncate(reconciliation, 160)))
+		}
+		fmt.Fprintln(b)
+	}
+}
+
+func formatTime(value *time.Time) string {
+	if value == nil || value.IsZero() {
+		return ""
+	}
+	return value.Format(time.RFC3339)
 }
 
 func mdEscape(s string) string {
