@@ -1,8 +1,16 @@
 package cluster
 
 import (
+	"context"
+	"errors"
+	"io"
+	"log/slog"
 	"strings"
 	"testing"
+	"time"
+
+	"k8s-upgrade/internal/executor"
+	"k8s-upgrade/internal/retry"
 )
 
 func TestParseReadyZ(t *testing.T) {
@@ -227,3 +235,60 @@ func TestParsePodsAcceptsGenericList(t *testing.T) {
 		t.Fatalf("unexpected generic List result: %+v", got)
 	}
 }
+
+type scriptedKubectlExecutor struct {
+	calls int
+	fail  error
+	stderr string
+	stdout string
+}
+
+func (e *scriptedKubectlExecutor) Describe() string { return "scripted-kubectl" }
+
+func (e *scriptedKubectlExecutor) Run(ctx context.Context, cmd executor.Command) (*executor.Result, error) {
+	e.calls++
+	if e.calls == 1 && e.fail != nil {
+		return &executor.Result{Op: cmd.Op, ExitCode: 1, Stderr: e.stderr}, nil
+	}
+	return &executor.Result{Op: cmd.Op, ExitCode: 0, Stdout: e.stdout}, nil
+}
+
+func TestNodeRetriesTransientReadOnlyObservation(t *testing.T) {
+	ex := &scriptedKubectlExecutor{
+		fail: errors.New("transient"),
+		stderr: "Unable to connect to the server: net/http: TLS handshake timeout",
+		stdout: `{"apiVersion":"v1","kind":"Node","metadata":{"name":"master01"},"status":{"conditions":[{"type":"Ready","status":"True"}],"nodeInfo":{"kubeletVersion":"v1.33.13"}}}`,
+	}
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	k := NewKubectl(ex, "/tmp/kubeconfig", "", log)
+	k.retryPolicy = retry.Policy{MaxAttempts: 3, InitialDelay: time.Millisecond, MaxDelay: time.Millisecond}
+
+	node, err := k.Node(context.Background(), "master01")
+	if err != nil {
+		t.Fatalf("Node: %v", err)
+	}
+	if ex.calls != 2 {
+		t.Fatalf("kubectl calls=%d, want 2", ex.calls)
+	}
+	if node.Name != "master01" || node.KubeletVersion != "v1.33.13" || !node.Ready {
+		t.Fatalf("unexpected node: %+v", node)
+	}
+}
+
+func TestNodeDoesNotRetryPermanentObservationError(t *testing.T) {
+	ex := &scriptedKubectlExecutor{
+		stderr: "Error from server (Forbidden): nodes is forbidden",
+	}
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	k := NewKubectl(ex, "/tmp/kubeconfig", "", log)
+	k.retryPolicy = retry.Policy{MaxAttempts: 5, InitialDelay: time.Millisecond, MaxDelay: time.Millisecond}
+
+	_, err := k.Node(context.Background(), "master01")
+	if err == nil || !strings.Contains(err.Error(), "Forbidden") {
+		t.Fatalf("expected Forbidden error, got %v", err)
+	}
+	if ex.calls != 1 {
+		t.Fatalf("kubectl calls=%d, want 1 for permanent error", ex.calls)
+	}
+}
+
