@@ -15,8 +15,9 @@ import (
 
 // Step couples a read-only verification with an idempotent execution.
 type Step struct {
-	ID      state.StepID
-	Applies func(*NodeContext) bool
+	ID       state.StepID
+	Mutation bool // true when Execute may change remote cluster or package state
+	Applies  func(*NodeContext) bool
 	Verify  func(*NodeContext) (state.Verdict, string)
 	Execute func(*NodeContext) error
 }
@@ -27,7 +28,7 @@ func verifiable(v state.Verdict, evidence string) (state.Verdict, string) { retu
 
 func repoConfiguredStep() Step {
 	return Step{
-		ID: state.StepRepoConfigured,
+		ID: state.StepRepoConfigured, Mutation: true,
 		Verify: func(c *NodeContext) (state.Verdict, string) {
 			want := c.Repo.SourceLine(c.Target)
 			res, err := c.run(executor.OpReadFile, "cat", []string{c.Cfg.Repo.SourceFilePath}, 30*time.Second, true,
@@ -100,7 +101,7 @@ func packagesVerifiedStep() Step {
 
 func kubeadmInstalledStep() Step {
 	return Step{
-		ID: state.StepKubeadmInstalled,
+		ID: state.StepKubeadmInstalled, Mutation: true,
 		Verify: func(c *NodeContext) (state.Verdict, string) {
 			got, err := c.Repo.PackageVersion(c.Ctx, "kubeadm")
 			if err != nil {
@@ -120,7 +121,7 @@ func kubeadmInstalledStep() Step {
 
 func kubeadmUpgradedStep() Step {
 	return Step{
-		ID: state.StepKubeadmUpgraded,
+		ID: state.StepKubeadmUpgraded, Mutation: true,
 		Verify: func(c *NodeContext) (state.Verdict, string) {
 			if c.Node.IsWorker() {
 				// kubeadm upgrade node leaves no versioned artifact; reaching
@@ -186,7 +187,7 @@ func kubeadmUpgradedStep() Step {
 
 func drainedStep() Step {
 	return Step{
-		ID: state.StepDrained,
+		ID: state.StepDrained, Mutation: true,
 		Verify: func(c *NodeContext) (state.Verdict, string) {
 			node, err := c.Cluster.Node(c.Ctx, c.Node.Name)
 			if err != nil {
@@ -221,7 +222,7 @@ func drainedStep() Step {
 
 func kubeletInstalledStep() Step {
 	return Step{
-		ID: state.StepKubeletInstalled,
+		ID: state.StepKubeletInstalled, Mutation: true,
 		Verify: func(c *NodeContext) (state.Verdict, string) {
 			for _, pkg := range c.managedPackages() {
 				got, err := c.Repo.PackageVersion(c.Ctx, pkg)
@@ -272,7 +273,7 @@ func verifyPackageHolds(c *NodeContext, packages []string) (state.Verdict, strin
 
 func kubeletRestartedStep() Step {
 	return Step{
-		ID: state.StepKubeletRestarted,
+		ID: state.StepKubeletRestarted, Mutation: true,
 		Verify: func(c *NodeContext) (state.Verdict, string) {
 			active, err := c.serviceActive()
 			if err != nil {
@@ -365,7 +366,7 @@ func verifiedStep() Step {
 
 func uncordonedStep() Step {
 	return Step{
-		ID: state.StepUncordoned,
+		ID: state.StepUncordoned, Mutation: true,
 		Applies: func(c *NodeContext) bool {
 			return !c.State.OriginallyUnschedulable
 		},
