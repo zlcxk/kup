@@ -107,8 +107,9 @@ k8s-upgrade run --version 1.35.11
 | `run --version X --dry-run` | 等价于预检 + 计划 | 否 |
 | `run --version X` | 按 `EXECUTION_MODE` 执行；preflight 模式下只做计划 | 取决于模式 |
 | `run --version X --execute` | 正式执行 | 是 |
-| `resume --version X` | 对账真实状态后继续 | 是 |
-| `status` | 当前阶段与每个节点的步骤状态 | 否 |
+| `resume --version X` | 对账真实状态后继续；只读观测遇到瞬时错误时自动有界重试 | 是 |
+| `reconcile --version X --node N --step S ...` | 人工核对远程变更结果后解除不确定步骤的恢复阻断 | 仅修改本地状态 |
+| `status` | 当前阶段、步骤证据与人工协调记录 | 否 |
 | `history` | 历史阶段列表 | 否 |
 | `report --version X` | 重新生成 Markdown / JSON 报告 | 否 |
 
@@ -181,7 +182,23 @@ state/<cluster>/
 3. 对每个步骤执行只读 `Verify`：
    - 已满足 → 跳过；
    - 记录成功但现实不符 → 使该步骤及后续失效，重新执行；
-   - 未知（例如节点被外部 cordon）→ 停止，退出码 6。
+   - 未知 → 停止，退出码 6；
+   - 只读查询出现 TLS handshake timeout、连接重置、429/5xx 等瞬时故障 → 指数退避重试（最多 5 次、总计不超过 75 秒）；Forbidden、NotFound、解析错误等确定性错误不重试。
+4. 只读查询允许自动重试；APT、kubeadm、drain、restart、uncordon 等变更命令不自动重放。若变更步骤在 kup 退出时仍为 `Running`，续跑将按不确定结果阻断，而不是猜测操作已经完成。
+
+对于 SSH 断连或进程异常退出导致的变更结果不确定，必须先在节点上确认远程进程已退出、检查实际包/集群状态，再显式记录协调：
+
+```bash
+k8s-upgrade reconcile --version 1.34.13 \\
+  --node cp-1 --step KubeadmInstalled \\
+  --confirm-remote-complete \\
+  --note "确认 apt/dpkg 已退出，目标包版本与 hold 状态已核对"
+k8s-upgrade resume --version 1.34.13
+```
+
+`reconcile` 不会把步骤直接标记成功；它只清除该步骤及后续步骤的旧状态，下一次 `resume` 仍必须先验证真实后置条件。此命令只用于已经完成人工核对的不确定操作，普通失败不能借此绕过。
+
+APT 只临时解除本次安装目标包中当前已 hold 的包；安装结束后按 `K8S_HOLD_MODE` 恢复并验证 hold 策略。非目标包不会被更改。若 SSH 结果不确定，工具不会在远端 apt 可能仍运行时追加 hold 命令。
 
 状态文件采用原子写入（临时文件 + fsync + rename），保留 `.bak`；主文件损坏时自动回退，双损坏则拒绝恢复。
 
@@ -202,7 +219,9 @@ logs/<cluster>/<date>-<target>/
 - 控制台：人类可读。
 - 文件：JSON lines，按节点分流。
 - 每条命令记录 op、argv、退出码、耗时、stdout/stderr 尾部。
+- 只读观测记录重试次数、退避等待与最终恢复/失败结果；变更操作不会自动重试。
 - 自动脱敏 token / password / secret / 私钥块 / kubeconfig 内容。
+- Markdown / JSON 报告包含节点步骤时间线、观测 evidence、错误和人工协调记录。
 
 报告中的检查状态严格区分 `PASS`、`FAIL`、`SKIPPED`、`NOT_CHECKED`、`MANUAL`。未执行的检查永远不会显示为 PASS。
 
@@ -269,8 +288,9 @@ go test ./...
 - 版本解析、版本链连续性、单步推进、Version Skew。
 - 配置与 Inventory 校验（重复、角色、版本链、SSH、仓库 URL、跳过阶段白名单）。
 - POSIX 命令转义、SSH 参数（严格主机密钥）、本地超时与退出码。
-- `apt-cache policy` 解析与精确版本选择。
-- 状态原子写、损坏恢复、文件锁冲突。
+- `apt-cache policy` 解析与精确版本选择；held target package 的模拟放行、hold 还原与最终状态验证。
+- 瞬时只读观测重试、Permanent 错误不重试。
+- 状态原子写、损坏恢复、文件锁冲突、不确定步骤人工协调。
 - 基于 FakeExecutor/FakeCluster 的完整编排：
   - 正常升级（3 Master + 2 Worker）；
   - drain 失败不 uncordon；
