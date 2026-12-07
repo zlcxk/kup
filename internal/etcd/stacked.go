@@ -537,9 +537,16 @@ func isUncertainRemoteCommand(err error) bool {
 // validateSnapshotStatus requires structured etcdutl JSON. Table text is
 // intentionally not parsed because spacing and formatting vary by release.
 func validateSnapshotStatus(output string) error {
+	// etcdctl v3.5 may emit a deprecation notice before its JSON payload.
+	// Extract exactly the JSON object rather than accepting arbitrary text.
+	start := strings.Index(output, "{")
+	end := strings.LastIndex(output, "}")
+	if start < 0 || end < start {
+		return fmt.Errorf("snapshot status output does not contain a JSON object: %q", strings.TrimSpace(output))
+	}
 	var status map[string]json.RawMessage
-	if err := json.Unmarshal([]byte(output), &status); err != nil {
-		return fmt.Errorf("parse etcdutl JSON status: %w", err)
+	if err := json.Unmarshal([]byte(output[start:end+1]), &status); err != nil {
+		return fmt.Errorf("parse snapshot status JSON: %w", err)
 	}
 	for _, key := range []string{"hash", "revision", "totalKey", "totalSize"} {
 		if _, ok := status[key]; !ok {
