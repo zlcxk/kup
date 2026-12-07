@@ -9,14 +9,17 @@ func TestValidateSnapshotStatus(t *testing.T) {
 		wantErr bool
 	}{
 		{
-			name: "valid snapshot",
-			output: "Hash: 0123456789abcdef\nRevision: 42\nTotal Keys: 100\nTotal Size: 1.2 MB\n",
+			name: "valid JSON status",
+			output: `{"hash":12345,"revision":42,"totalKey":100,"totalSize":2048}`,
 		},
 		{name: "empty output", output: "", wantErr: true},
-		{name: "missing hash", output: "Revision: 42\nTotal Keys: 100\n", wantErr: true},
-		{name: "missing revision", output: "Hash: 0123456789abcdef\nTotal Keys: 100\n", wantErr: true},
-		{name: "zero revision", output: "Hash: 0123456789abcdef\nRevision: 0\n", wantErr: true},
-		{name: "malformed hash", output: "Hash: not-a-hash\nRevision: 42\n", wantErr: true},
+		{name: "malformed JSON", output: `{"hash":123`, wantErr: true},
+		{name: "missing hash", output: `{"revision":42,"totalKey":100,"totalSize":2048}`, wantErr: true},
+		{name: "missing revision", output: `{"hash":12345,"totalKey":100,"totalSize":2048}`, wantErr: true},
+		{name: "zero revision", output: `{"hash":12345,"revision":0,"totalKey":100,"totalSize":2048}`, wantErr: true},
+		{name: "zero size", output: `{"hash":12345,"revision":42,"totalKey":100,"totalSize":0}`, wantErr: true},
+		{name: "malformed hash", output: `{"hash":"not-a-number","revision":42,"totalKey":100,"totalSize":2048}`, wantErr: true},
+		{name: "table output rejected", output: "+---------+----------+\\n| HASH | REVISION |\\n", wantErr: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
