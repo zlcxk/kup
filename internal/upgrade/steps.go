@@ -224,7 +224,8 @@ func kubeletInstalledStep() Step {
 	return Step{
 		ID: state.StepKubeletInstalled, Mutation: true,
 		Verify: func(c *NodeContext) (state.Verdict, string) {
-			for _, pkg := range c.managedPackages() {
+			packages := c.kubeletPackages()
+			for _, pkg := range packages {
 				got, err := c.Repo.PackageVersion(c.Ctx, pkg)
 				if err != nil {
 					return verifiable(state.Unknown, "cannot query "+pkg+" package version: "+err.Error())
@@ -233,10 +234,10 @@ func kubeletInstalledStep() Step {
 					return verifiable(state.NotSatisfied, fmt.Sprintf("%s installed=%q target=%q", pkg, got, c.Packages[pkg]))
 				}
 			}
-			return verifyPackageHolds(c, c.managedPackages())
+			return verifyPackageHolds(c, packages)
 		},
 		Execute: func(c *NodeContext) error {
-			return c.Repo.Install(c.Ctx, c.packageMap(), repository.HoldMode(c.Cfg.Exec.HoldMode), c.State.PackageHolds)
+			return c.Repo.Install(c.Ctx, c.kubeletPackageMap(), repository.HoldMode(c.Cfg.Exec.HoldMode), c.State.PackageHolds)
 		},
 	}
 }
@@ -410,6 +411,25 @@ func (c *NodeContext) managedPackages() []string {
 	}
 	sort.Strings(pkgs)
 	return pkgs
+}
+
+func (c *NodeContext) kubeletPackages() []string {
+	packages := []string{"kubelet"}
+	if !c.Node.IsWorker() || c.Cfg.Worker.InstallKubectl {
+		packages = append(packages, "kubectl")
+	}
+	sort.Strings(packages)
+	return packages
+}
+
+func (c *NodeContext) kubeletPackageMap() map[string]string {
+	out := make(map[string]string)
+	for _, pkg := range c.kubeletPackages() {
+		if version, ok := c.Packages[pkg]; ok {
+			out[pkg] = version
+		}
+	}
+	return out
 }
 
 func (c *NodeContext) packageMap() map[string]string {
