@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
 	"regexp"
 	"strings"
 	"time"
@@ -388,6 +389,19 @@ func (c *Cluster) WaitPodPhase(ctx context.Context, namespace, pod, phase string
 	return fmt.Errorf("pod %s/%s not found", namespace, pod)
 }
 
+// CopyFromPod simulates kubectl cp by writing the selected etcd node's snapshot.
+func (c *Cluster) CopyFromPod(ctx context.Context, namespace, pod, container, source, destination string) error {
+	if namespace != "kube-system" || container != "etcd" || !strings.HasPrefix(pod, "etcd-") {
+		return fmt.Errorf("fake: unsupported pod copy source %s/%s:%s", namespace, pod, source)
+	}
+	node := strings.TrimPrefix(pod, "etcd-")
+	host, ok := c.env.Hosts[node]
+	if !ok {
+		return fmt.Errorf("fake: etcd node %s not found", node)
+	}
+	return os.WriteFile(destination, host.snapshotBytes(), 0o600)
+}
+
 func (c *Cluster) ExecInPod(ctx context.Context, namespace, pod string, argv []string) (*executor.Result, error) {
 	joined := strings.Join(argv, " ")
 	switch {
@@ -395,6 +409,10 @@ func (c *Cluster) ExecInPod(ctx context.Context, namespace, pod string, argv []s
 		return &executor.Result{Op: executor.OpEtcdctl, Stdout: c.etcdStatusJSON(), ExitCode: 0}, nil
 	case strings.Contains(joined, "member list"):
 		return &executor.Result{Op: executor.OpEtcdctl, Stdout: c.etcdMemberJSON(), ExitCode: 0}, nil
+	case strings.Contains(joined, "snapshot status"):
+		return &executor.Result{Op: executor.OpEtcdctl, Stdout: "Hash: 1234567890abcdef\nRevision: 42\nTotal Keys: 10\nTotal Size: 22 B\n", ExitCode: 0}, nil
+	case strings.Contains(joined, "snapshot save"), strings.Contains(joined, "tar --version"), strings.Contains(joined, "etcdctl version"), strings.Contains(joined, "rm -f"):
+		return &executor.Result{Op: executor.OpEtcdctl, Stdout: "ok\n", ExitCode: 0}, nil
 	case strings.Contains(joined, "cilium-dbg"):
 		return &executor.Result{Op: executor.OpKubectl, Stdout: "Cilium is OK: 42/42 nodes ready\n", ExitCode: 0}, nil
 	}
