@@ -117,6 +117,9 @@ func (m *Manager) ReconcileStep(node string, id StepID, note string) error {
 	if note == "" {
 		return fmt.Errorf("a reconciliation note is required")
 	}
+	if !IsMutationStep(id) {
+		return fmt.Errorf("step %s is read-only and cannot be manually reconciled", id)
+	}
 	var reconcileErr error
 	err := m.Update(func(stage *StageState) {
 		n := stage.Node(node)
