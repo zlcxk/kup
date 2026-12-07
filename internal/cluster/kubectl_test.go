@@ -69,3 +69,100 @@ func TestParsePodsRejectsUnknownObject(t *testing.T) {
 		t.Fatal("expected non-Pod object to be rejected")
 	}
 }
+
+
+func TestParseNodesAcceptsNodeAndNodeList(t *testing.T) {
+	single := `{
+		"apiVersion":"v1",
+		"kind":"Node",
+		"metadata":{
+			"name":"master01",
+			"labels":{"node-role.kubernetes.io/control-plane":""}
+		},
+		"spec":{"unschedulable":true},
+		"status":{
+			"conditions":[{"type":"Ready","status":"True","reason":"KubeletReady","message":"ready"}],
+			"nodeInfo":{
+				"kubeletVersion":"v1.33.13",
+				"osImage":"Ubuntu 24.04.1 LTS",
+				"architecture":"amd64",
+				"containerRuntimeVersion":"containerd://2.0.5"
+			},
+			"addresses":[{"type":"InternalIP","address":"172.30.170.254"}]
+		}
+	}`
+
+	got, err := parseNodes([]byte(single))
+	if err != nil {
+		t.Fatalf("parse single Node: %v", err)
+	}
+	if len(got) != 1 {
+		t.Fatalf("single Node count = %d, want 1", len(got))
+	}
+	node := got[0]
+	if node.Name != "master01" || !node.Unschedulable || !node.IsControlPlane || !node.Ready {
+		t.Fatalf("unexpected single Node identity/status: %+v", node)
+	}
+	if node.KubeletVersion != "v1.33.13" || node.OSImage != "Ubuntu 24.04.1 LTS" ||
+		node.Architecture != "amd64" || node.RuntimeVersion != "containerd://2.0.5" ||
+		node.InternalIP != "172.30.170.254" {
+		t.Fatalf("unexpected single Node details: %+v", node)
+	}
+	if condition, ok := node.Conditions["Ready"]; !ok || condition.Reason != "KubeletReady" || condition.Message != "ready" {
+		t.Fatalf("Ready condition not preserved: %+v", node.Conditions)
+	}
+
+	list := `{
+		"apiVersion":"v1",
+		"kind":"NodeList",
+		"items":[
+			{
+				"metadata":{"name":"master01","labels":{"node-role.kubernetes.io/control-plane":""}},
+				"spec":{"unschedulable":true},
+				"status":{"nodeInfo":{"kubeletVersion":"v1.33.13"}}
+			},
+			{
+				"metadata":{"name":"worker01","labels":{"node-role.kubernetes.io/worker":""}},
+				"status":{"nodeInfo":{"kubeletVersion":"v1.32.13"}}
+			}
+		]
+	}`
+	got, err = parseNodes([]byte(list))
+	if err != nil {
+		t.Fatalf("parse NodeList: %v", err)
+	}
+	if len(got) != 2 || got[0].Name != "master01" || got[1].Name != "worker01" ||
+		!got[0].IsControlPlane || got[1].IsControlPlane {
+		t.Fatalf("unexpected NodeList result: %+v", got)
+	}
+}
+
+func TestParseNodesAcceptsEmptyNodeList(t *testing.T) {
+	got, err := parseNodes([]byte(`{"apiVersion":"v1","kind":"NodeList","items":[]}`))
+	if err != nil {
+		t.Fatalf("parse empty NodeList: %v", err)
+	}
+	if len(got) != 0 {
+		t.Fatalf("empty NodeList count = %d, want 0", len(got))
+	}
+}
+
+func TestParseNodesRejectsUnknownOrMalformedObjects(t *testing.T) {
+	tests := []struct {
+		name string
+		data string
+	}{
+		{name: "unknown kind", data: `{"apiVersion":"v1","kind":"Pod","metadata":{"name":"not-a-node"}}`},
+		{name: "missing kind", data: `{"metadata":{"name":"master01"}}`},
+		{name: "Node without metadata.name", data: `{"apiVersion":"v1","kind":"Node","metadata":{}}`},
+		{name: "NodeList item without metadata.name", data: `{"apiVersion":"v1","kind":"NodeList","items":[{"metadata":{}}]}`},
+		{name: "invalid JSON", data: `{"kind":`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if _, err := parseNodes([]byte(tt.data)); err == nil {
+				t.Fatal("expected parseNodes to reject malformed or unsupported object")
+			}
+		})
+	}
+}
