@@ -18,6 +18,7 @@ import (
 	"k8s-upgrade/internal/executor"
 	"k8s-upgrade/internal/health"
 	"k8s-upgrade/internal/repository"
+	"k8s-upgrade/internal/retry"
 	"k8s-upgrade/internal/version"
 )
 
@@ -309,12 +310,9 @@ func probeFacts(ctx context.Context, ex executor.Executor, node config.Node, cfg
 		Timeout:    cfg.Exec.ProbeTimeout,
 		KillRemote: true,
 	}
-	res, err := ex.Run(ctx, cmd)
+	res, err := runReadOnlyCommand(ctx, ex, log, node.Name, cmd)
 	if err != nil {
 		return f, fmt.Errorf("probe: %w", err)
-	}
-	if !res.OK() {
-		return f, fmt.Errorf("probe failed (exit %d): %s", res.ExitCode, tail(res.Stderr, 400))
 	}
 	kv := parseKV(res.Stdout)
 	f.OSID = kv["os_id"]
@@ -343,13 +341,13 @@ func probeFacts(ctx context.Context, ex executor.Executor, node config.Node, cfg
 		}
 	}
 	if f.KubeadmPackage != "" {
-		out, err := ex.Run(ctx, executor.Command{
+		out, err := runReadOnlyCommand(ctx, ex, log, node.Name, executor.Command{
 			Op:      executor.OpKubeadmVersion,
 			Path:    "kubeadm",
 			Args:    []string{"version", "-o", "short"},
 			Timeout: 30 * time.Second,
 		})
-		if err == nil && out.OK() {
+		if err == nil {
 			f.KubeadmVersion = strings.TrimSpace(out.Stdout)
 		}
 	}
@@ -362,6 +360,46 @@ func probeFacts(ctx context.Context, ex executor.Executor, node config.Node, cfg
 		f.RepoLine = strings.TrimSpace(line)
 	}
 	return f, nil
+}
+
+// runReadOnlyCommand applies the shared bounded retry policy to a
+// remote observation. It is intentionally not used for any mutation op.
+func runReadOnlyCommand(ctx context.Context, ex executor.Executor, log *slog.Logger, node string, cmd executor.Command) (*executor.Result, error) {
+	if log == nil {
+		log = slog.Default()
+	}
+	command := cmd.Desc
+	if command == "" {
+		command = executor.Display(cmd.Path, cmd.Args...)
+	}
+	var result *executor.Result
+	outcome, err := retry.Do(ctx, retry.PolicyForTimeout(retry.ObservationPolicy, cmd.Timeout), command,
+		func(attemptCtx context.Context) error {
+			var runErr error
+			result, runErr = ex.Run(attemptCtx, cmd)
+			if runErr != nil {
+				return runErr
+			}
+			if result == nil {
+				return fmt.Errorf("%s returned no command result", command)
+			}
+			if !result.OK() {
+				return fmt.Errorf("%s failed (exit %d): %s", command, result.ExitCode, tail(result.Stderr, 400))
+			}
+			return nil
+		}, retry.IsTransientObservation, func(event retry.Event) {
+			log.Warn("transient read-only host observation failure; retrying",
+				"node", node, "command", command, "attempt", event.Attempt,
+				"next_attempt", event.Attempt+1, "delay", event.Delay, "error", event.Err)
+		})
+	if err != nil {
+		return result, err
+	}
+	if outcome.Attempts > 1 {
+		log.Info("read-only host observation recovered", "node", node, "command", command,
+			"attempts", outcome.Attempts, "duration", outcome.Elapsed.Round(time.Millisecond))
+	}
+	return result, nil
 }
 
 func parseKV(out string) map[string]string {
