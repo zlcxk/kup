@@ -37,3 +37,35 @@ func TestParseReadyZ(t *testing.T) {
 		})
 	}
 }
+
+func TestParsePodsAcceptsPodAndPodList(t *testing.T) {
+	single := `{
+		"apiVersion":"v1",
+		"kind":"Pod",
+		"metadata":{"name":"etcd-master01","labels":{"component":"etcd"}},
+		"spec":{"nodeName":"master01","containers":[{"image":"registry.k8s.io/etcd:3.5.16"}]},
+		"status":{"phase":"Running","containerStatuses":[{"ready":true,"restartCount":2}]}
+	}`
+	got, err := parsePods([]byte(single))
+	if err != nil {
+		t.Fatalf("parse single Pod: %v", err)
+	}
+	if len(got) != 1 || got[0].Name != "etcd-master01" || got[0].NodeName != "master01" || got[0].Phase != "Running" || !got[0].Ready || got[0].Restarts != 2 || len(got[0].Images) != 1 {
+		t.Fatalf("unexpected single Pod result: %+v", got)
+	}
+
+	list := `{"apiVersion":"v1","kind":"PodList","items":[{"metadata":{"name":"etcd-master01"},"spec":{"nodeName":"master01"},"status":{"phase":"Running","containerStatuses":[{"ready":true}]}}]}`
+	got, err = parsePods([]byte(list))
+	if err != nil {
+		t.Fatalf("parse PodList: %v", err)
+	}
+	if len(got) != 1 || got[0].Name != "etcd-master01" {
+		t.Fatalf("unexpected PodList result: %+v", got)
+	}
+}
+
+func TestParsePodsRejectsUnknownObject(t *testing.T) {
+	if _, err := parsePods([]byte(`{"kind":"Node","metadata":{"name":"master01"}}`)); err == nil {
+		t.Fatal("expected non-Pod object to be rejected")
+	}
+}
