@@ -187,3 +187,21 @@ func TestManagerReconcileRequiresNote(t *testing.T) {
 	}
 }
 
+func TestManagerReconcileRejectsReadOnlyStep(t *testing.T) {
+	store := NewStore(t.TempDir())
+	st := NewStage("cluster-a", "1.33.13", "1.34.13", []NodeState{
+		NewNodeState("cp-1", "first-control-plane", "10.0.0.11", "1.33.13", "1.34.13"),
+	}, "test", "host", "")
+	if err := store.Save(st); err != nil {
+		t.Fatal(err)
+	}
+	mgr := NewManager(store, st)
+	if err := mgr.BeginStep("cp-1", StepNodeReady); err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.ReconcileStep("cp-1", StepNodeReady, "operator checked"); err == nil ||
+		!strings.Contains(err.Error(), "read-only") {
+		t.Fatalf("expected read-only reconciliation to be rejected, got %v", err)
+	}
+}
+
