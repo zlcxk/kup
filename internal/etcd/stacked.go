@@ -18,6 +18,7 @@ import (
 
 	"k8s-upgrade/internal/cluster"
 	"k8s-upgrade/internal/executor"
+	"k8s-upgrade/internal/retry"
 )
 
 const (
@@ -145,11 +146,34 @@ func (s *Stacked) etcdctl(ctx context.Context, pod string, args ...string) (stri
 		"--key=" + etcdCertDir + "/healthcheck-client.key",
 	}
 	argv = append(argv, args...)
-	res, err := s.cluster.ExecInPod(ctx, etcdSnapshotPodNS, pod, argv)
+	var output string
+	command := "etcdctl " + strings.Join(args, " ")
+	outcome, err := retry.Do(ctx, retry.ObservationPolicy, command, func(attemptCtx context.Context) error {
+		res, runErr := s.cluster.ExecInPod(attemptCtx, etcdSnapshotPodNS, pod, argv)
+		if runErr != nil {
+			return runErr
+		}
+		if res == nil || !res.OK() {
+			if res == nil {
+				return fmt.Errorf("%s returned no command result", command)
+			}
+			return fmt.Errorf("%s failed (exit %d): %s", command, res.ExitCode, strings.TrimSpace(res.Stderr))
+		}
+		output = res.Stdout
+		return nil
+	}, retry.IsTransientObservation, func(event retry.Event) {
+		s.log.Warn("transient read-only etcd observation failure; retrying",
+			"pod", pod, "command", command, "attempt", event.Attempt,
+			"next_attempt", event.Attempt+1, "delay", event.Delay, "error", event.Err)
+	})
 	if err != nil {
 		return "", err
 	}
-	return res.Stdout, nil
+	if outcome.Attempts > 1 {
+		s.log.Info("etcd observation recovered", "pod", pod, "command", command,
+			"attempts", outcome.Attempts, "duration", outcome.Elapsed.Round(time.Millisecond))
+	}
+	return output, nil
 }
 
 func parseEtcdStatus(out string) ([]Member, error) {
