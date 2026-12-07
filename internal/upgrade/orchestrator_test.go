@@ -309,7 +309,7 @@ func TestDrainFailureStopsAndDoesNotUncordon(t *testing.T) {
 
 func TestResumeAfterKubeletRestartFailure(t *testing.T) {
 	h := newHarness(t, func(env *fake.Env) {
-		env.Hosts["worker-1"].FailOps[executor.OpSystemctl] = "Job for kubelet.service failed"
+		env.Hosts["worker-1"].FailActions["restart"] = "Job for kubelet.service failed"
 	})
 	obs := h.preflight()
 	plan := h.plan(obs)
@@ -325,7 +325,7 @@ func TestResumeAfterKubeletRestartFailure(t *testing.T) {
 		t.Fatalf("apply count before resume = %d", got)
 	}
 
-	delete(h.hosts["worker-1"].FailOps, executor.OpSystemctl)
+	delete(h.hosts["worker-1"].FailActions, "restart")
 	mgr2, err := h.run(plan, mgr.Stage())
 	if err != nil {
 		t.Fatalf("resume: %v", err)
