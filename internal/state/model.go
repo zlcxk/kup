@@ -51,6 +51,23 @@ var AllSteps = []StepID{
 	StepKubeletRestarted, StepNodeReady, StepVerified, StepUncordoned,
 }
 
+ // MutationSteps is the authoritative set of steps whose Execute phase may
+ // change remote node or cluster state and therefore may require reconciliation.
+var MutationSteps = []StepID{
+	StepRepoConfigured, StepPackagesVerified, StepKubeadmInstalled,
+	StepKubeadmUpgraded, StepDrained, StepKubeletInstalled,
+	StepKubeletRestarted, StepUncordoned,
+}
+
+func IsMutationStep(id StepID) bool {
+	for _, candidate := range MutationSteps {
+		if candidate == id {
+			return true
+		}
+	}
+	return false
+}
+
 type StepStatus string
 
 const (
