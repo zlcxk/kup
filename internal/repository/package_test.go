@@ -240,3 +240,25 @@ func TestInstallDoesNotRestoreHoldsAfterUncertainAPTOutcome(t *testing.T) {
 	}
 }
 
+func TestSimulateInstallRejectsHeldDependencyOutsideApprovedTargets(t *testing.T) {
+	host := fake.NewHost("cp-1", "10.0.0.1", "first-control-plane", "1.33.13")
+	host.Holds["held-library"] = true
+	host.SimulatedChanges = []string{"Inst held-library [1.0-1] (2.0-1 Simulation)"}
+	manager, _ := testManager(host)
+
+	err := manager.SimulateInstall(context.Background(), map[string]string{
+		"kubeadm": "1.34.13-1.1",
+	})
+	if err == nil || !strings.Contains(err.Error(), "held dependency held-library") {
+		t.Fatalf("expected unapproved held dependency to block simulation, got %v", err)
+	}
+	if !host.Holds["kubeadm"] || !host.Holds["held-library"] {
+		t.Fatalf("simulation must not mutate hold state: %#v", host.Holds)
+	}
+	for _, call := range host.CallLog {
+		if call.Op == executor.OpAptInstall || call.Op == executor.OpAptMark {
+			t.Fatalf("simulation must not install packages or alter holds: %+v", call)
+		}
+	}
+}
+
