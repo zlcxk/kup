@@ -68,6 +68,14 @@ func TestEndpointChecksFailClosed(t *testing.T) {
 			t.Fatalf("inconsistent topology must block endpoint verification: %+v", results)
 		}
 	})
+
+	t.Run("same control-plane count with different node identity blocks", func(t *testing.T) {
+		wrongNodes := []cluster.Node{{Name: "another-master", InternalIP: "172.30.170.254", IsControlPlane: true}}
+		results := endpointChecks(context.Background(), singleRT, wrongNodes, "https://172.30.170.254:6443", "")
+		if len(results) != 1 || results[0].Status != health.NOT_CHECKED || !results[0].Blocking() {
+			t.Fatalf("control-plane identity mismatch must block endpoint verification: %+v", results)
+		}
+	})
 }
 
 func TestVersionChecksBlockPartialAPIServerObservation(t *testing.T) {
