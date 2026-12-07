@@ -346,8 +346,6 @@ func (c *Cluster) ExecInPod(ctx context.Context, namespace, pod string, argv []s
 		return &executor.Result{Op: executor.OpEtcdctl, Stdout: c.etcdStatusJSON(), ExitCode: 0}, nil
 	case strings.Contains(joined, "member list"):
 		return &executor.Result{Op: executor.OpEtcdctl, Stdout: c.etcdMemberJSON(), ExitCode: 0}, nil
-	case strings.Contains(joined, "snapshot save"), strings.Contains(joined, "tar --version"), strings.Contains(joined, "etcdctl version"), strings.Contains(joined, "rm -f"):
-		return &executor.Result{Op: executor.OpEtcdctl, Stdout: "ok\n", ExitCode: 0}, nil
 	case strings.Contains(joined, "cilium-dbg"):
 		return &executor.Result{Op: executor.OpKubectl, Stdout: "Cilium is OK: 42/42 nodes ready\n", ExitCode: 0}, nil
 	}
