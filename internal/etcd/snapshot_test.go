@@ -90,3 +90,50 @@ func TestSnapshotBlocksWhenHostEtcdctlProbeFails(t *testing.T) {
 		}
 	}
 }
+
+func TestSnapshotFallsBackToEtcdctlStatusOnEtcd35(t *testing.T) {
+	host := fake.NewHost("cp-1", "10.0.0.11", "first-control-plane", "1.33.13")
+	host.EtcdMember = true
+	host.EtcdHealthy = true
+	host.EtcdutlAvailable = false
+	env := fake.NewEnv(host)
+	checker := NewStacked(env.Cluster(), map[string]executor.Executor{host.Name: env.Executor(host.Name)}, []string{host.Name}, false, "", 0, nil)
+
+	got, err := checker.Snapshot(context.Background(), t.TempDir(), "fallback")
+	if err != nil {
+		t.Fatalf("Snapshot() with etcdctl 3.5 status fallback failed: %v", err)
+	}
+	if !strings.Contains(got.Tool, "etcdctl-snapshot-status") {
+		t.Fatalf("expected etcdctl snapshot status fallback, got tool metadata %q", got.Tool)
+	}
+}
+
+func TestSnapshotRejectsIncompatibleHostEtcdctlVersion(t *testing.T) {
+	host := fake.NewHost("cp-1", "10.0.0.11", "first-control-plane", "1.33.13")
+	host.EtcdMember = true
+	host.EtcdHealthy = true
+	host.EtcdctlVersion = "3.6.1"
+	env := fake.NewEnv(host)
+	checker := NewStacked(env.Cluster(), map[string]executor.Executor{host.Name: env.Executor(host.Name)}, []string{host.Name}, false, "", 0, nil)
+
+	if _, err := checker.Snapshot(context.Background(), t.TempDir(), "version-mismatch"); err == nil {
+		t.Fatal("expected host etcdctl/server version mismatch to block snapshot")
+	}
+	for path := range host.Files {
+		if strings.HasPrefix(path, "/var/tmp/kup-etcd-snapshot-") {
+			t.Fatalf("snapshot should not have started with an incompatible etcdctl version: %s", path)
+		}
+	}
+}
+
+func TestSameEtcdMinor(t *testing.T) {
+	if !sameEtcdMinor("3.5.16", "v3.5.16") {
+		t.Fatal("matching etcd minor versions should be accepted")
+	}
+	if sameEtcdMinor("3.6.0", "3.5.16") {
+		t.Fatal("different etcd minor versions must be rejected")
+	}
+	if sameEtcdMinor("", "3.5.16") {
+		t.Fatal("unknown versions must be rejected")
+	}
+}
