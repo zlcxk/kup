@@ -298,6 +298,7 @@ ETCDCTL_API=3 "$ETCDCTL" --endpoints=https://127.0.0.1:2379 --cacert=` + executo
 		return nil, fmt.Errorf("local etcd endpoint on %s is not healthy: %s", node, strings.TrimSpace(hostHealth.Stderr))
 	}
 	statusTool := "etcdutl"
+	toolDescription := fmt.Sprintf("etcdctl %s + etcdutl %s", etcdctlVersion, etcdutlVersion)
 	if etcdutlVersion != "" {
 		if !sameEtcdMinor(etcdutlVersion, member.Version) {
 			return nil, fmt.Errorf("host etcdutl version %s does not match running etcd %s on node %s", etcdutlVersion, member.Version, node)
@@ -309,10 +310,14 @@ ETCDCTL_API=3 "$ETCDCTL" --endpoints=https://127.0.0.1:2379 --cacert=` + executo
 			return nil, fmt.Errorf("host has no etcdutl; etcdctl snapshot status fallback is supported only with etcd 3.5.x (server is %s)", member.Version)
 		}
 		statusTool = "etcdctl-snapshot-status"
+		toolDescription = fmt.Sprintf("etcdctl %s (snapshot status fallback)", etcdctlVersion)
 	}
 
 	if err := os.MkdirAll(destDir, 0o700); err != nil {
 		return nil, fmt.Errorf("create snapshot destination: %w", err)
+	}
+	if err := os.Chmod(destDir, 0o700); err != nil {
+		return nil, fmt.Errorf("secure snapshot destination permissions: %w", err)
 	}
 	ts := time.Now().UTC()
 	fileName := fmt.Sprintf("kup-etcd-snapshot-%d.db", ts.UnixNano())
@@ -435,7 +440,7 @@ exec "$ETCDUTL" --write-out=json snapshot status "$1"
 	return &Snapshot{
 		Path: localPath, SHA256: localSHA, Size: localSize,
 		TakenAt: ts, Node: node, Verified: true,
-		Tool: fmt.Sprintf("etcdctl %s + %s", etcdctlVersion, statusTool),
+		Tool: toolDescription,
 	}, nil
 }
 
