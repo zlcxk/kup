@@ -11,6 +11,17 @@ import (
 	"k8s-upgrade/internal/state"
 )
 
+type StepReport struct {
+	ID                  string     `json:"id"`
+	Status              string     `json:"status"`
+	StartedAt           *time.Time `json:"startedAt,omitempty"`
+	EndedAt             *time.Time `json:"endedAt,omitempty"`
+	Evidence            string     `json:"evidence,omitempty"`
+	Error               string     `json:"error,omitempty"`
+	ReconciledAt        *time.Time `json:"reconciledAt,omitempty"`
+	ReconciliationNote  string     `json:"reconciliationNote,omitempty"`
+}
+
 type NodeReport struct {
 	Name               string `json:"name"`
 	Role               string `json:"role"`
@@ -20,7 +31,8 @@ type NodeReport struct {
 	Kubelet            string `json:"kubelet,omitempty"`
 	Status             string `json:"status"`
 	LastError          string `json:"lastError,omitempty"`
-	OriginallyCordoned bool   `json:"originallyCordoned,omitempty"`
+	OriginallyCordoned bool         `json:"originallyCordoned,omitempty"`
+	Steps              []StepReport `json:"steps,omitempty"`
 }
 
 type CheckReport struct {
@@ -95,6 +107,18 @@ func Build(st *state.StageState) *Report {
 			Status:             string(n.Status),
 			LastError:          n.LastError,
 			OriginallyCordoned: n.OriginallyUnschedulable,
+		}
+		for _, id := range state.AllSteps {
+			step := n.Steps[id]
+			if step == nil || (step.Status == state.StepPending && step.ReconciledAt == nil) {
+				continue
+			}
+			nr.Steps = append(nr.Steps, StepReport{
+				ID: string(id), Status: string(step.Status),
+				StartedAt: step.StartedAt, EndedAt: step.EndedAt,
+				Evidence: step.Evidence, Error: step.Error,
+				ReconciledAt: step.ReconciledAt, ReconciliationNote: step.ReconciliationNote,
+			})
 		}
 		if n.IsControlPlaneRole() {
 			r.ControlPlane = append(r.ControlPlane, nr)
