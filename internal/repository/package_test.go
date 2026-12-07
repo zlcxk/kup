@@ -3,6 +3,7 @@ package repository
 import (
 	"context"
 	"io"
+	"reflect"
 	"log/slog"
 	"strings"
 	"testing"
@@ -259,6 +260,14 @@ func TestSimulateInstallRejectsHeldDependencyOutsideApprovedTargets(t *testing.T
 		if call.Op == executor.OpAptInstall || call.Op == executor.OpAptMark {
 			t.Fatalf("simulation must not install packages or alter holds: %+v", call)
 		}
+	}
+}
+
+func TestParseSimulationChanges(t *testing.T) {
+	got := parseSimulationChanges("Inst kubeadm [1.32.13-1.1] (1.33.13-1.1)\nRemv held-library [1.0-1]\nConf libc6 (2.35-1)\nInst kubeadm [1.33.13-1.1] (1.33.13-1.1)")
+	want := []string{"kubeadm", "held-library", "libc6"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("parseSimulationChanges()=%v, want %v", got, want)
 	}
 }
 
