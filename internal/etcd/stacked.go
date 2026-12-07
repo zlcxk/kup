@@ -10,7 +10,6 @@ import (
 	"io"
 	"log/slog"
 	"os"
-	"path"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -243,8 +242,8 @@ func (e *UncertainSnapshotError) Error() string {
 func (e *UncertainSnapshotError) Unwrap() error { return e.Cause }
 
 var (
-	etcdctlVersionRE = regexp.MustCompile(`(?m)^etcdctl version:\\s*v?([0-9]+\\.[0-9]+\\.[0-9]+)`)
-	etcdutlVersionRE = regexp.MustCompile(`(?m)^etcdutl version:\\s*v?([0-9]+\\.[0-9]+\\.[0-9]+)`)
+	etcdctlVersionRE = regexp.MustCompile(`(?m)^etcdctl version:\s*v?([0-9]+\\.[0-9]+\\.[0-9]+)`)
+	etcdutlVersionRE = regexp.MustCompile(`(?m)^etcdutl version:\s*v?([0-9]+\\.[0-9]+\\.[0-9]+)`)
 )
 
 // Snapshot runs etcdctl directly on a healthy control-plane host over SSH.
