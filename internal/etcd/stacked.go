@@ -242,8 +242,11 @@ func (s *Stacked) Snapshot(ctx context.Context, destDir, stage string) (*Snapsho
 
 	// kubectl cp requires tar inside the source container. Probe this before
 	// creating a potentially large snapshot so unsupported images fail early.
-	if _, err := s.cluster.ExecInPod(ctx, etcdSnapshotPodNS, pod, []string{"tar", "--version"}); err != nil {
+	if _, err := s.cluster.ExecInPod(ctx, etcdSnapshotPodNS, pod, []string{"tar", "--help"}); err != nil {
 		return nil, fmt.Errorf("etcd container %s does not provide tar required by kubectl cp: %w", pod, err)
+	}
+	if _, err := s.cluster.ExecInPod(ctx, etcdSnapshotPodNS, pod, []string{"rm", "-f", "/tmp/kup-etcd-cleanup-probe"}); err != nil {
+		return nil, fmt.Errorf("etcd container %s cannot remove temporary snapshot files: %w", pod, err)
 	}
 
 	ts := time.Now().UTC()
@@ -253,12 +256,18 @@ func (s *Stacked) Snapshot(ctx context.Context, destDir, stage string) (*Snapsho
 	partialPath := localPath + ".partial"
 
 	// The snapshot is temporary inside the etcd container. Always attempt
-	// cleanup, including after transfer or verification failures.
+	// cleanup, including after transfer or verification failures. A cleanup
+	// failure after a successful copy blocks the upgrade and retains the
+	// verified operator-host backup for diagnosis/recovery.
+	cleaned := false
 	defer func() {
+		if cleaned {
+			return
+		}
 		cleanupCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
 		if _, cleanupErr := s.cluster.ExecInPod(cleanupCtx, etcdSnapshotPodNS, pod, []string{"rm", "-f", remotePath}); cleanupErr != nil {
-			s.log.Warn("failed to remove temporary etcd snapshot from container", "pod", pod, "path", remotePath, "error", cleanupErr)
+			s.log.Error("failed to remove temporary etcd snapshot from container", "pod", pod, "path", remotePath, "error", cleanupErr)
 		}
 		_ = os.Remove(partialPath)
 	}()
@@ -297,6 +306,13 @@ func (s *Stacked) Snapshot(ctx context.Context, destDir, stage string) (*Snapsho
 	if err := os.Rename(partialPath, localPath); err != nil {
 		return nil, fmt.Errorf("finalize transferred etcd snapshot: %w", err)
 	}
+	cleanupCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	_, cleanupErr := s.cluster.ExecInPod(cleanupCtx, etcdSnapshotPodNS, pod, []string{"rm", "-f", remotePath})
+	cancel()
+	if cleanupErr != nil {
+		return nil, fmt.Errorf("snapshot is verified and copied to %s, but temporary container file %s could not be removed; upgrade is blocked: %w", localPath, remotePath, cleanupErr)
+	}
+	cleaned = true
 
 	return &Snapshot{
 		Path: localPath, SHA256: localSHA, Size: localSize,
