@@ -24,17 +24,12 @@ var ciliumCompat = map[string]string{
 	"1.34": "1.18.0",
 }
 
-func (e *Engine) CiliumChecks(ctx context.Context) []Result {
+func (e *Engine) ciliumChecks(ctx context.Context, pods []cluster.Pod) []Result {
 	var out []Result
-
-	agents, err := e.Cluster.Pods(ctx, "kube-system")
-	if err != nil {
-		return []Result{{ID: "cilium", Title: "Cilium", Status: NOT_CHECKED, Detail: "cannot list pods: " + err.Error()}}
-	}
 	var agentPods []cluster.Pod
 	var operatorPods []cluster.Pod
-	for _, p := range agents {
-		if p.Labels["k8s-app"] == "cilium" {
+	for _, p := range pods {
+		if p.Labels["k8s-app"] == "cilium" || p.Labels["app.kubernetes.io/name"] == "cilium" {
 			agentPods = append(agentPods, p)
 		}
 		if strings.HasPrefix(p.Name, "cilium-operator-") {
@@ -42,9 +37,8 @@ func (e *Engine) CiliumChecks(ctx context.Context) []Result {
 		}
 	}
 	if len(agentPods) == 0 {
-		out = append(out, Result{ID: "cilium/agent", Title: "Cilium agents", Status: NOT_CHECKED,
-			Detail: "no cilium agent pods found (Cilium may not be the CNI)"})
-		return out
+		return []Result{{ID: "cilium/agent", Title: "Cilium agents", Status: NOT_CHECKED,
+			Severity: SeverityBlocking, Detail: "Cilium was detected but no agent pods were found"}}
 	}
 
 	ready := 0
@@ -102,7 +96,7 @@ func (e *Engine) CiliumChecks(ctx context.Context) []Result {
 	}
 
 	// Datapath status from the first agent.
-	statusRes, serr := e.Cluster.ExecInPod(ctx, "kube-system", agentPods[0].Name,
+	statusRes, serr := e.Cluster.ExecInPod(ctx, agentPods[0].Namespace, agentPods[0].Name,
 		[]string{"cilium-dbg", "status", "--verbose"})
 	if serr != nil {
 		out = append(out, Result{ID: "cilium/datapath", Title: "Cilium datapath status", Status: NOT_CHECKED, Detail: serr.Error()})
