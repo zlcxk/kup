@@ -1,6 +1,14 @@
 package etcd
 
-import "testing"
+import (
+	"context"
+	"os"
+	"strings"
+	"testing"
+
+	"k8s-upgrade/internal/executor"
+	"k8s-upgrade/internal/fake"
+)
 
 func TestValidateSnapshotStatus(t *testing.T) {
 	tests := []struct {
@@ -82,5 +90,53 @@ func TestEtcdDataDir(t *testing.T) {
 	}
 	if got := etcdDataDir(nil, nil); got != "/var/lib/etcd" {
 		t.Fatalf("default etcdDataDir() = %q, want /var/lib/etcd", got)
+	}
+}
+
+func TestSnapshotUsesHostEtcdToolsAndRemovesRemoteTemporaryFile(t *testing.T) {
+	host := fake.NewHost("cp-1", "10.0.0.11", "first-control-plane", "1.33.13")
+	host.EtcdMember = true
+	host.EtcdHealthy = true
+	env := fake.NewEnv(host)
+	execs := map[string]executor.Executor{
+		host.Name: env.Executor(host.Name),
+	}
+	checker := NewStacked(env.Cluster(), execs, []string{host.Name}, false, "", 0, nil)
+
+	got, err := checker.Snapshot(context.Background(), t.TempDir(), "1.32 -> 1.33.13")
+	if err != nil {
+		t.Fatalf("Snapshot() error = %v", err)
+	}
+	if !got.Verified || got.Size <= 0 || got.SHA256 == "" {
+		t.Fatalf("snapshot metadata is incomplete: %+v", got)
+	}
+	if !strings.Contains(got.Tool, "etcdctl 3.5.16") {
+		t.Fatalf("snapshot tool metadata = %q", got.Tool)
+	}
+	if _, err := os.Stat(got.Path); err != nil {
+		t.Fatalf("local snapshot was not retained: %v", err)
+	}
+	for path := range host.Files {
+		if strings.HasPrefix(path, "/var/tmp/kup-etcd-snapshot-") {
+			t.Fatalf("remote temporary snapshot was not removed: %s", path)
+		}
+	}
+}
+
+func TestSnapshotBlocksWhenHostEtcdctlProbeFails(t *testing.T) {
+	host := fake.NewHost("cp-1", "10.0.0.11", "first-control-plane", "1.33.13")
+	host.EtcdMember = true
+	host.EtcdHealthy = true
+	env := fake.NewEnv(host)
+	host.FailOps[executor.OpEtcdctl] = "host etcdctl version probe failed"
+	checker := NewStacked(env.Cluster(), map[string]executor.Executor{host.Name: env.Executor(host.Name)}, []string{host.Name}, false, "", 0, nil)
+
+	if _, err := checker.Snapshot(context.Background(), t.TempDir(), "test"); err == nil {
+		t.Fatal("expected host etcdctl probe failure to block snapshot")
+	}
+	for path := range host.Files {
+		if strings.HasPrefix(path, "/var/tmp/kup-etcd-snapshot-") {
+			t.Fatalf("snapshot should not have started after tool probe failure: %s", path)
+		}
 	}
 }
