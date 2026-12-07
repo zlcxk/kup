@@ -236,6 +236,16 @@ func (o *Orchestrator) runNode(ctx context.Context, node config.Node, steps []St
 			}
 			continue
 		}
+
+		// If kup itself exited while a mutating step was Running, the remote
+		// process may still be active. Do not infer completion from a matching
+		// postcondition or replay the mutation until an operator reconciles it.
+		if prev := nctx.State.Steps[step.ID]; step.Mutation && prev != nil && prev.Status == state.StepRunning {
+			msg := executor.RemoteExecutionUncertainPrefix + fmt.Sprintf(" previous kup process exited while mutating step %s on %s was still marked Running; inspect the remote process and actual node state, then use the reconcile command with explicit acknowledgement", step.ID, node.Name)
+			_ = o.Mgr.FailStep(node.Name, step.ID, msg)
+			return &NeedsAttentionError{Message: msg}
+		}
+
 		verdict, evidence := step.Verify(nctx)
 
 		// An SSH timeout/disconnect cannot prove that the remote process ended.
@@ -244,7 +254,7 @@ func (o *Orchestrator) runNode(ctx context.Context, node config.Node, steps []St
 		// Always stop for explicit operator reconciliation before advancing.
 		if prev := nctx.State.Steps[step.ID]; prev != nil &&
 			(prev.Status == state.StepFailed || prev.Status == state.StepInterrupted) &&
-			strings.HasPrefix(strings.ToLower(strings.TrimSpace(prev.Error)), executor.RemoteExecutionUncertainPrefix) {
+			strings.Contains(strings.ToLower(prev.Error), strings.ToLower(executor.RemoteExecutionUncertainPrefix)) {
 			msg := fmt.Sprintf("%s on %s previously ended with an uncertain remote outcome; current verification is %s (%s). Confirm the remote process has exited and reconcile this step in the saved state before resuming", step.ID, node.Name, verdict, evidence)
 			return &NeedsAttentionError{Message: msg}
 		}
@@ -280,7 +290,7 @@ func (o *Orchestrator) runNode(ctx context.Context, node config.Node, steps []St
 		if err != nil {
 			var uncertain *executor.RemoteExecutionUncertainError
 			if errors.As(err, &uncertain) {
-				msg := uncertain.Error()
+				msg := err.Error()
 				_ = o.Mgr.FailStep(node.Name, step.ID, msg)
 				return &NeedsAttentionError{Message: fmt.Sprintf("%s on %s: %s; inspect the remote process and node state before resuming", step.ID, node.Name, msg)}
 			}
