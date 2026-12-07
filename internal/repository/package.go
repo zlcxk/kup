@@ -168,7 +168,7 @@ func (m *Manager) SimulateInstall(ctx context.Context, exact map[string]string) 
 	return nil
 }
 
-var aptSimulationChangeRE = regexp.MustCompile(`(?m)^\\s*(?:Inst|Remv|Conf)\\s+([^\\s]+)`)
+var aptSimulationChangeRE = regexp.MustCompile(`(?m)^[[:space:]]*(?:Inst|Remv|Conf)[[:space:]]+([^[:space:]]+)`)
 
 func parseSimulationChanges(output string) []string {
 	matches := aptSimulationChangeRE.FindAllStringSubmatch(output, -1)
