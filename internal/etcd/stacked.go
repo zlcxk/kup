@@ -311,8 +311,8 @@ func (s *Stacked) Snapshot(ctx context.Context, destDir, stage string) (*Snapsho
 // validateSnapshotStatus rejects empty or incomplete etcdutl output. A
 // successful process exit alone is not sufficient evidence of a valid snapshot.
 func validateSnapshotStatus(output string) error {
-	hashRE := regexp.MustCompile(`(?im)^\\s*Hash:\\s*[0-9a-f]+\\s*$`)
-	revisionRE := regexp.MustCompile(`(?im)^\\s*Revision:\\s*[1-9][0-9]*\\s*$`)
+	hashRE := regexp.MustCompile(`(?im)^\s*Hash:\s*[0-9a-f]+\s*$`)
+	revisionRE := regexp.MustCompile(`(?im)^\s*Revision:\s*[1-9][0-9]*\s*$`)
 	if !hashRE.MatchString(output) || !revisionRE.MatchString(output) {
 		return fmt.Errorf("etcdutl output did not contain a valid Hash and non-zero Revision: %q", strings.TrimSpace(output))
 	}
