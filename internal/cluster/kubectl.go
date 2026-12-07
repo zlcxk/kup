@@ -415,43 +415,72 @@ type nodeEntry struct {
 	} `json:"status"`
 }
 
+func parseNodeEntry(e nodeEntry) (Node, error) {
+	if strings.TrimSpace(e.Metadata.Name) == "" {
+		return Node{}, fmt.Errorf("node entry has no metadata.name")
+	}
+
+	n := Node{
+		Name:           e.Metadata.Name,
+		Unschedulable:  e.Spec.Unschedulable,
+		KubeletVersion: strings.TrimSpace(e.Status.NodeInfo.KubeletVersion),
+		OSImage:        e.Status.NodeInfo.OSImage,
+		Architecture:   e.Status.NodeInfo.Architecture,
+		RuntimeVersion: e.Status.NodeInfo.ContainerRuntimeVersion,
+		Conditions:     map[string]NodeCondition{},
+	}
+	_, n.IsControlPlane = e.Metadata.Labels["node-role.kubernetes.io/control-plane"]
+	if !n.IsControlPlane {
+		_, n.IsControlPlane = e.Metadata.Labels["node-role.kubernetes.io/master"]
+	}
+	for _, c := range e.Status.Conditions {
+		n.Conditions[c.Type] = NodeCondition{Type: c.Type, Status: c.Status, Reason: c.Reason, Message: c.Message}
+	}
+	if c, ok := n.Conditions["Ready"]; ok {
+		n.Ready = strings.EqualFold(c.Status, "True")
+	}
+	for _, a := range e.Status.Addresses {
+		if a.Type == "InternalIP" {
+			n.InternalIP = a.Address
+			break
+		}
+	}
+	return n, nil
+}
+
 func parseNodes(data []byte) ([]Node, error) {
-	var list struct {
+	var envelope struct {
+		Kind  string     `json:"kind"`
 		Items []nodeEntry `json:"items"`
 	}
-	if err := json.Unmarshal(data, &list); err != nil {
+	if err := json.Unmarshal(data, &envelope); err != nil {
 		return nil, fmt.Errorf("parse nodes: %w", err)
 	}
-	out := make([]Node, 0, len(list.Items))
-	for _, e := range list.Items {
-		n := Node{
-			Name:           e.Metadata.Name,
-			Unschedulable:  e.Spec.Unschedulable,
-			KubeletVersion: strings.TrimSpace(e.Status.NodeInfo.KubeletVersion),
-			OSImage:        e.Status.NodeInfo.OSImage,
-			Architecture:   e.Status.NodeInfo.Architecture,
-			RuntimeVersion: e.Status.NodeInfo.ContainerRuntimeVersion,
-			Conditions:     map[string]NodeCondition{},
-		}
-		_, n.IsControlPlane = e.Metadata.Labels["node-role.kubernetes.io/control-plane"]
-		if !n.IsControlPlane {
-			_, n.IsControlPlane = e.Metadata.Labels["node-role.kubernetes.io/master"]
-		}
-		for _, c := range e.Status.Conditions {
-			n.Conditions[c.Type] = NodeCondition{Type: c.Type, Status: c.Status, Reason: c.Reason, Message: c.Message}
-		}
-		if c, ok := n.Conditions["Ready"]; ok {
-			n.Ready = strings.EqualFold(c.Status, "True")
-		}
-		for _, a := range e.Status.Addresses {
-			if a.Type == "InternalIP" {
-				n.InternalIP = a.Address
-				break
+
+	switch envelope.Kind {
+	case "NodeList":
+		out := make([]Node, 0, len(envelope.Items))
+		for i, entry := range envelope.Items {
+			node, err := parseNodeEntry(entry)
+			if err != nil {
+				return nil, fmt.Errorf("parse nodes: items[%d]: %w", i, err)
 			}
+			out = append(out, node)
 		}
-		out = append(out, n)
+		return out, nil
+	case "Node":
+		var entry nodeEntry
+		if err := json.Unmarshal(data, &entry); err != nil {
+			return nil, fmt.Errorf("parse node: %w", err)
+		}
+		node, err := parseNodeEntry(entry)
+		if err != nil {
+			return nil, fmt.Errorf("parse node: %w", err)
+		}
+		return []Node{node}, nil
+	default:
+		return nil, fmt.Errorf("parse nodes: response kind %q is neither Node nor NodeList", envelope.Kind)
 	}
-	return out, nil
 }
 
 type podEntry struct {
