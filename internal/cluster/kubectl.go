@@ -78,7 +78,7 @@ func (k *Kubectl) runReadOnly(ctx context.Context, timeout, requestTimeout time.
 	var result *executor.Result
 	outcome, err := retry.Do(
 		ctx,
-		k.retryPolicy,
+		retry.PolicyForTimeout(k.retryPolicy, timeout),
 		command,
 		func(attemptCtx context.Context) error {
 			var runErr error
