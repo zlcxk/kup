@@ -320,8 +320,9 @@ func (s *Stacked) Snapshot(ctx context.Context, destDir, stage string) (*Snapsho
 	// From this point onward etcdctl has exited, so the hostPath file is stable.
 	// Always try to remove it on a known-completion failure.
 	cleaned := false
+	keepRemote := false
 	defer func() {
-		if !cleaned {
+		if !cleaned && !keepRemote {
 			cleanupCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()
 			if cleanupErr := removeRemoteFile(cleanupCtx, ex, hostPath); cleanupErr != nil {
@@ -331,10 +332,11 @@ func (s *Stacked) Snapshot(ctx context.Context, destDir, stage string) (*Snapsho
 		_ = os.Remove(partialPath)
 	}()
 
-	verifyArgs := []string{"/usr/local/bin/etcdutl", "snapshot", "status", containerPath, "--write-out=table"}
+	verifyArgs := []string{"/usr/local/bin/etcdutl", "snapshot", "status", "--write-out=json", containerPath}
 	verify, err := s.cluster.ExecInPod(ctx, etcdSnapshotPodNS, pod, verifyArgs)
 	if err != nil {
 		if isUncertainPodCommand(err) {
+			keepRemote = true
 			return nil, &UncertainSnapshotError{ContainerPath: containerPath, HostPath: hostPath, Cause: err}
 		}
 		return nil, fmt.Errorf("verify etcd snapshot on %s: %w", node, err)
@@ -351,14 +353,14 @@ func (s *Stacked) Snapshot(ctx context.Context, destDir, stage string) (*Snapsho
 		return nil, fmt.Errorf("snapshot on node %s is empty", node)
 	}
 	if err := fetcher.FetchFile(ctx, hostPath, partialPath); err != nil {
-		return nil, fmt.Errorf("fetch etcd snapshot from node %s: %w (remote snapshot retained at %s)", node, err, hostPath)
+		return nil, fmt.Errorf("fetch etcd snapshot from node %s: %w (temporary source: %s; cleanup will be attempted)", node, err, hostPath)
 	}
 	localSHA, localSize, err := localFileInfo(partialPath)
 	if err != nil {
 		return nil, fmt.Errorf("verify transferred snapshot file: %w", err)
 	}
 	if localSHA != remoteSHA || localSize != remoteSize {
-		return nil, fmt.Errorf("etcd snapshot checksum/size mismatch after transfer: remote=%s/%d local=%s/%d (remote snapshot retained at %s)",
+		return nil, fmt.Errorf("etcd snapshot checksum/size mismatch after transfer: remote=%s/%d local=%s/%d (temporary source: %s; cleanup will be attempted)",
 			remoteSHA, remoteSize, localSHA, localSize, hostPath)
 	}
 	if err := os.Rename(partialPath, localPath); err != nil {
@@ -530,13 +532,33 @@ func isUncertainPodCommand(err error) bool {
 	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.As(err, &timeout)
 }
 
-// validateSnapshotStatus rejects empty or incomplete etcdutl output. A
-// successful process exit alone is not sufficient evidence of a valid snapshot.
+// validateSnapshotStatus requires structured etcdutl JSON. Table text is
+// intentionally not parsed because spacing and formatting vary by release.
 func validateSnapshotStatus(output string) error {
-	hashRE := regexp.MustCompile(`(?im)^\s*Hash:\s*[0-9a-f]+\s*$`)
-	revisionRE := regexp.MustCompile(`(?im)^\s*Revision:\s*[1-9][0-9]*\s*$`)
-	if !hashRE.MatchString(output) || !revisionRE.MatchString(output) {
-		return fmt.Errorf("etcdutl output did not contain a valid Hash and non-zero Revision: %q", strings.TrimSpace(output))
+	var status map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(output), &status); err != nil {
+		return fmt.Errorf("parse etcdutl JSON status: %w", err)
+	}
+	for _, key := range []string{"hash", "revision", "totalKey", "totalSize"} {
+		if _, ok := status[key]; !ok {
+			return fmt.Errorf("etcdutl status is missing %q: %s", key, strings.TrimSpace(output))
+		}
+	}
+	var revision int64
+	if err := json.Unmarshal(status["revision"], &revision); err != nil || revision <= 0 {
+		return fmt.Errorf("etcdutl returned an invalid snapshot revision: %s", strings.TrimSpace(string(status["revision"])))
+	}
+	var totalSize int64
+	if err := json.Unmarshal(status["totalSize"], &totalSize); err != nil || totalSize <= 0 {
+		return fmt.Errorf("etcdutl returned an invalid snapshot size: %s", strings.TrimSpace(string(status["totalSize"])))
+	}
+	var totalKeys int64
+	if err := json.Unmarshal(status["totalKey"], &totalKeys); err != nil || totalKeys < 0 {
+		return fmt.Errorf("etcdutl returned an invalid total key count: %s", strings.TrimSpace(string(status["totalKey"])))
+	}
+	var hash uint64
+	if err := json.Unmarshal(status["hash"], &hash); err != nil {
+		return fmt.Errorf("etcdutl returned an invalid snapshot hash: %s", strings.TrimSpace(string(status["hash"])))
 	}
 	return nil
 }
