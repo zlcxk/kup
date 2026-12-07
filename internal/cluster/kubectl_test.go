@@ -166,3 +166,64 @@ func TestParseNodesRejectsUnknownOrMalformedObjects(t *testing.T) {
 		})
 	}
 }
+
+func TestParseNodesAcceptsGenericList(t *testing.T) {
+	data := `{
+		"apiVersion":"v1",
+		"kind":"List",
+		"items":[{
+			"apiVersion":"v1",
+			"kind":"Node",
+			"metadata":{"name":"master01","labels":{"node-role.kubernetes.io/control-plane":""}},
+			"spec":{"unschedulable":true},
+			"status":{"nodeInfo":{"kubeletVersion":"v1.33.13"}}
+		}]
+	}`
+
+	got, err := parseNodes([]byte(data))
+	if err != nil {
+		t.Fatalf("parse generic List of Nodes: %v", err)
+	}
+	if len(got) != 1 || got[0].Name != "master01" || !got[0].IsControlPlane ||
+		!got[0].Unschedulable || got[0].KubeletVersion != "v1.33.13" {
+		t.Fatalf("unexpected generic List result: %+v", got)
+	}
+}
+
+func TestParseNodesRejectsNonNodeGenericListItems(t *testing.T) {
+	data := `{
+		"apiVersion":"v1",
+		"kind":"List",
+		"items":[{
+			"apiVersion":"v1",
+			"kind":"Pod",
+			"metadata":{"name":"not-a-node"}
+		}]
+	}`
+	if _, err := parseNodes([]byte(data)); err == nil {
+		t.Fatal("expected generic List containing a Pod to be rejected")
+	}
+}
+
+func TestParsePodsAcceptsGenericList(t *testing.T) {
+	data := `{
+		"apiVersion":"v1",
+		"kind":"List",
+		"items":[{
+			"apiVersion":"v1",
+			"kind":"Pod",
+			"metadata":{"name":"etcd-master01","labels":{"component":"etcd"}},
+			"spec":{"nodeName":"master01","containers":[{"image":"registry.k8s.io/etcd:3.5.24"}]},
+			"status":{"phase":"Running","containerStatuses":[{"ready":true,"restartCount":1}]}
+		}]
+	}`
+
+	got, err := parsePods([]byte(data))
+	if err != nil {
+		t.Fatalf("parse generic List of Pods: %v", err)
+	}
+	if len(got) != 1 || got[0].Name != "etcd-master01" || got[0].NodeName != "master01" ||
+		got[0].Phase != "Running" || !got[0].Ready || got[0].Restarts != 1 {
+		t.Fatalf("unexpected generic List result: %+v", got)
+	}
+}
