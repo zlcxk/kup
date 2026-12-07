@@ -137,3 +137,14 @@ func TestSameEtcdMinor(t *testing.T) {
 		t.Fatal("unknown versions must be rejected")
 	}
 }
+
+func TestSnapshotRejectsRemovedHelperPodMethod(t *testing.T) {
+	host := fake.NewHost("cp-1", "10.0.0.11", "first-control-plane", "1.33.13")
+	env := fake.NewEnv(host)
+	checker := NewStacked(env.Cluster(), map[string]executor.Executor{host.Name: env.Executor(host.Name)}, []string{host.Name}, false, "helper-pod", 0, nil)
+
+	_, err := checker.Snapshot(context.Background(), t.TempDir(), "legacy")
+	if err == nil || !strings.Contains(err.Error(), "no longer supported") {
+		t.Fatalf("helper-pod method should fail with a migration hint, got %v", err)
+	}
+}
