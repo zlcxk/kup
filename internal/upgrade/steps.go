@@ -31,18 +31,14 @@ func repoConfiguredStep() Step {
 		ID: state.StepRepoConfigured, Mutation: true,
 		Verify: func(c *NodeContext) (state.Verdict, string) {
 			want := c.Repo.SourceLine(c.Target)
-			res, err := c.run(executor.OpReadFile, "cat", []string{c.Cfg.Repo.SourceFilePath}, 30*time.Second, true,
-				map[string]string{"path": c.Cfg.Repo.SourceFilePath})
+			actual, err := c.Repo.ReadSource(c.Ctx)
 			if err != nil {
-				return verifiable(state.Unknown, "cannot determine repository source: "+err.Error())
-			}
-			if !res.OK() {
-				if strings.Contains(strings.ToLower(res.Stderr), "no such file or directory") {
+				if strings.Contains(strings.ToLower(err.Error()), "no such file or directory") {
 					return verifiable(state.NotSatisfied, "source file does not exist")
 				}
-				return verifiable(state.Unknown, "cannot determine repository source: "+strings.TrimSpace(res.Stderr))
+				return verifiable(state.Unknown, "cannot determine repository source: "+err.Error())
 			}
-			if strings.TrimSpace(res.Stdout) != strings.TrimSpace(want) {
+			if strings.TrimSpace(actual) != strings.TrimSpace(want) {
 				return verifiable(state.NotSatisfied, "source file content differs from target minor repository")
 			}
 			return verifiable(state.Satisfied, c.Repo.RepoURL(c.Target))
@@ -55,7 +51,7 @@ func repoConfiguredStep() Step {
 
 func packagesVerifiedStep() Step {
 	return Step{
-		ID: state.StepPackagesVerified,
+		ID: state.StepPackagesVerified, Mutation: true,
 		Verify: func(c *NodeContext) (state.Verdict, string) {
 			if err := c.captureOriginalPackageHolds(); err != nil {
 				return verifiable(state.Unknown, "cannot establish original package hold state: "+err.Error())
