@@ -217,84 +217,106 @@ func applyMemberNames(members []Member, listOut string) error {
 	return nil
 }
 
-// Snapshot takes a snapshot on a control plane node using a short-lived
-// helper pod, verifies it with etcdutl, then copies it to the operator host.
+// podFileCopier is implemented by the kubectl client. kubectl cp transfers
+// the snapshot to the machine running kup; it does not write to the Pod's node.
+type podFileCopier interface {
+	CopyFromPod(ctx context.Context, namespace, pod, container, source, destination string) error
+}
+
+// Snapshot takes a snapshot using the etcdctl/etcdutl binaries in an existing
+// etcd static Pod, verifies it there, and copies it to the kup operator host.
+// No helper Pod is created and no snapshot is stored in the node's host backup
+// directory.
 func (s *Stacked) Snapshot(ctx context.Context, destDir, stage string) (*Snapshot, error) {
-	if s.method == "host-etcdctl" {
-		return s.snapshotViaHost(ctx, destDir, stage)
-	}
-	node, image, err := s.snapshotTarget(ctx)
+	pod, err := s.etcdPod(ctx)
 	if err != nil {
 		return nil, err
 	}
-	ex, ok := s.execs[node]
-	if !ok {
-		return nil, fmt.Errorf("no executor for control plane node %s", node)
+	node := strings.TrimPrefix(pod, "etcd-")
+	if node == pod {
+		return nil, fmt.Errorf("unexpected etcd Pod name %q", pod)
 	}
-	fetcher, ok := ex.(executor.FileFetcher)
+	copier, ok := s.cluster.(podFileCopier)
 	if !ok {
-		return nil, fmt.Errorf("executor for %s cannot fetch files", node)
+		return nil, fmt.Errorf("cluster client does not support kubectl cp from Pods")
 	}
 	if err := os.MkdirAll(destDir, 0o700); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("create snapshot destination: %w", err)
+	}
+
+	// kubectl cp requires tar inside the source container. Probe this before
+	// creating a potentially large snapshot so unsupported images fail early.
+	if _, err := s.cluster.ExecInPod(ctx, etcdSnapshotPodNS, pod, []string{"tar", "--version"}); err != nil {
+		return nil, fmt.Errorf("etcd container %s does not provide tar required by kubectl cp: %w", pod, err)
 	}
 
 	ts := time.Now().UTC()
 	fileName := fmt.Sprintf("etcd-%s-%s.db", sanitizeStage(stage), ts.Format("20060102T150405Z"))
-	podName := fmt.Sprintf("k8s-upgrade-etcd-snap-%d", ts.UnixNano())
-	remotePath := path.Join(nodeBackupDir, fileName)
+	remotePath := fmt.Sprintf("/tmp/kup-etcd-snapshot-%d.db", ts.UnixNano())
+	localPath := filepath.Join(destDir, fileName)
+	partialPath := localPath + ".partial"
 
-	manifest := helperPodManifest(podName, node, image, remotePath)
-	if err := s.cluster.Apply(ctx, []byte(manifest)); err != nil {
-		return nil, fmt.Errorf("create etcd snapshot helper pod: %w", err)
-	}
+	// The snapshot is temporary inside the etcd container. Always attempt
+	// cleanup, including after transfer or verification failures.
 	defer func() {
-		dctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+		cleanupCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
-		if err := s.cluster.DeletePod(dctx, etcdSnapshotPodNS, podName); err != nil {
-			s.log.Warn("failed to delete etcd snapshot helper pod", "pod", podName, "error", err)
+		if _, cleanupErr := s.cluster.ExecInPod(cleanupCtx, etcdSnapshotPodNS, pod, []string{"rm", "-f", remotePath}); cleanupErr != nil {
+			s.log.Warn("failed to remove temporary etcd snapshot from container", "pod", pod, "path", remotePath, "error", cleanupErr)
 		}
+		_ = os.Remove(partialPath)
 	}()
 
-	if err := s.cluster.WaitPodPhase(ctx, etcdSnapshotPodNS, podName, "Succeeded", s.timeout); err != nil {
-		logs := s.podDiagnostics(ctx, podName)
-		return nil, fmt.Errorf("etcd snapshot pod did not succeed: %w\n%s", err, logs)
+	etcdctl := []string{
+		"/usr/local/bin/etcdctl",
+		"--endpoints=https://127.0.0.1:2379",
+		"--cacert=" + etcdCAFile,
+		"--cert=" + etcdCertDir + "/healthcheck-client.crt",
+		"--key=" + etcdCertDir + "/healthcheck-client.key",
 	}
-	verifyLogs, _ := s.cluster.PodLogs(ctx, etcdSnapshotPodNS, podName, "verify")
-	low := strings.ToLower(verifyLogs)
-	if strings.TrimSpace(verifyLogs) == "" || !(strings.Contains(low, "hash") || strings.Contains(low, "revision")) {
-		return nil, fmt.Errorf("etcdutl snapshot status produced no verifiable output; refusing to trust the snapshot: %q", strings.TrimSpace(verifyLogs))
-	}
-
-	remoteSHA, remoteSize, err := s.remoteFileInfo(ctx, ex, remotePath)
-	if err != nil {
-		return nil, err
+	saveArgs := append(append([]string{}, etcdctl...), "snapshot", "save", remotePath)
+	if _, err := s.cluster.ExecInPod(ctx, etcdSnapshotPodNS, pod, saveArgs); err != nil {
+		return nil, fmt.Errorf("create etcd snapshot on %s: %w", node, err)
 	}
 
-	localPath := filepath.Join(destDir, fileName)
-	if err := fetcher.FetchFile(ctx, remotePath, localPath); err != nil {
-		return nil, fmt.Errorf("fetch etcd snapshot: %w", err)
-	}
-	localSHA, localSize, err := localFileInfo(localPath)
+	verifyArgs := []string{"/usr/local/bin/etcdutl", "snapshot", "status", remotePath, "--write-out=table"}
+	verify, err := s.cluster.ExecInPod(ctx, etcdSnapshotPodNS, pod, verifyArgs)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("verify etcd snapshot on %s: %w", node, err)
 	}
-	if localSHA != remoteSHA {
-		return nil, fmt.Errorf("etcd snapshot checksum mismatch after transfer: remote=%s local=%s", remoteSHA, localSHA)
+	if err := validateSnapshotStatus(verify.Stdout); err != nil {
+		return nil, fmt.Errorf("etcd snapshot verification on %s failed: %w", node, err)
 	}
-	if localSize != remoteSize {
-		return nil, fmt.Errorf("etcd snapshot size mismatch after transfer: remote=%d local=%d", remoteSize, localSize)
+
+	if err := copier.CopyFromPod(ctx, etcdSnapshotPodNS, pod, "etcd", remotePath, partialPath); err != nil {
+		return nil, fmt.Errorf("copy etcd snapshot from Pod %s to kup host: %w", pod, err)
+	}
+	localSHA, localSize, err := localFileInfo(partialPath)
+	if err != nil {
+		return nil, fmt.Errorf("verify transferred snapshot file: %w", err)
+	}
+	if localSize == 0 {
+		return nil, fmt.Errorf("transferred etcd snapshot is empty")
+	}
+	if err := os.Rename(partialPath, localPath); err != nil {
+		return nil, fmt.Errorf("finalize transferred etcd snapshot: %w", err)
 	}
 
 	return &Snapshot{
-		Path:     localPath,
-		SHA256:   localSHA,
-		Size:     localSize,
-		TakenAt:  ts,
-		Node:     node,
-		Verified: true,
-		Tool:     "etcdutl",
+		Path: localPath, SHA256: localSHA, Size: localSize,
+		TakenAt: ts, Node: node, Verified: true, Tool: "etcdutl",
 	}, nil
+}
+
+// validateSnapshotStatus rejects empty or incomplete etcdutl output. A
+// successful process exit alone is not sufficient evidence of a valid snapshot.
+func validateSnapshotStatus(output string) error {
+	hashRE := regexp.MustCompile(`(?im)^\\s*Hash:\\s*[0-9a-f]+\\s*$`)
+	revisionRE := regexp.MustCompile(`(?im)^\\s*Revision:\\s*[1-9][0-9]*\\s*$`)
+	if !hashRE.MatchString(output) || !revisionRE.MatchString(output) {
+		return fmt.Errorf("etcdutl output did not contain a valid Hash and non-zero Revision: %q", strings.TrimSpace(output))
+	}
+	return nil
 }
 
 func (s *Stacked) snapshotTarget(ctx context.Context) (node, image string, err error) {
