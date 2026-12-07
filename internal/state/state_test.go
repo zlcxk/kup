@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"strings"
 )
 
 func TestStoreSaveLoadAndBackupRecovery(t *testing.T) {
@@ -114,3 +115,75 @@ func TestManagerStepTransitions(t *testing.T) {
 		t.Fatal("manager update was not persisted")
 	}
 }
+
+func TestManagerReconcileUncertainStep(t *testing.T) {
+	store := NewStore(t.TempDir())
+	st := NewStage("cluster-a", "1.33.13", "1.34.13", []NodeState{
+		NewNodeState("cp-1", "first-control-plane", "10.0.0.11", "1.33.13", "1.34.13"),
+	}, "test", "host", "")
+	if err := store.Save(st); err != nil {
+		t.Fatal(err)
+	}
+	mgr := NewManager(store, st)
+	if err := mgr.FailStep("cp-1", StepKubeletInstalled, "remote execution outcome uncertain: SSH disconnected"); err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.BeginStep("cp-1", StepKubeletRestarted); err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.ReconcileStep("cp-1", StepKubeletInstalled, "verified apt/dpkg are idle and package versions/holds match"); err != nil {
+		t.Fatalf("ReconcileStep: %v", err)
+	}
+
+	n := mgr.Stage().Node("cp-1")
+	step := n.Steps[StepKubeletInstalled]
+	if step.Status != StepPending || step.Error != "" || step.ReconciledAt == nil ||
+		!strings.Contains(step.ReconciliationNote, "apt/dpkg are idle") {
+		t.Fatalf("reconciliation metadata not recorded: %+v", step)
+	}
+	if n.Steps[StepKubeletRestarted].Status != StepPending {
+		t.Fatal("reconciliation must reset later steps")
+	}
+	persisted, _, err := store.Load("cluster-a", "1.34.13")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if persisted.Node("cp-1").Steps[StepKubeletInstalled].ReconciledAt == nil {
+		t.Fatal("reconciliation was not persisted")
+	}
+}
+
+func TestManagerReconcileRejectsOrdinaryFailure(t *testing.T) {
+	store := NewStore(t.TempDir())
+	st := NewStage("cluster-a", "1.33.13", "1.34.13", []NodeState{
+		NewNodeState("cp-1", "first-control-plane", "10.0.0.11", "1.33.13", "1.34.13"),
+	}, "test", "host", "")
+	if err := store.Save(st); err != nil {
+		t.Fatal(err)
+	}
+	mgr := NewManager(store, st)
+	if err := mgr.FailStep("cp-1", StepKubeletInstalled, "APT returned exit 100"); err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.ReconcileStep("cp-1", StepKubeletInstalled, "checked"); err == nil {
+		t.Fatal("ordinary failure must not be bypassed by reconcile")
+	}
+}
+
+func TestManagerReconcileRequiresNote(t *testing.T) {
+	store := NewStore(t.TempDir())
+	st := NewStage("cluster-a", "1.33.13", "1.34.13", []NodeState{
+		NewNodeState("cp-1", "first-control-plane", "10.0.0.11", "1.33.13", "1.34.13"),
+	}, "test", "host", "")
+	if err := store.Save(st); err != nil {
+		t.Fatal(err)
+	}
+	mgr := NewManager(store, st)
+	if err := mgr.BeginStep("cp-1", StepKubeadmInstalled); err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.ReconcileStep("cp-1", StepKubeadmInstalled, " "); err == nil {
+		t.Fatal("empty reconciliation note must be rejected")
+	}
+}
+
