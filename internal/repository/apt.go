@@ -89,7 +89,7 @@ func (m *Manager) run(ctx context.Context, op executor.Op, timeout time.Duration
 func (m *Manager) runReadOnly(ctx context.Context, op executor.Op, timeout time.Duration, path string, args []string, meta map[string]string) (*executor.Result, error) {
 	command := path + " " + strings.Join(args, " ")
 	var result *executor.Result
-	outcome, err := retry.Do(ctx, m.retryPolicy, command, func(attemptCtx context.Context) error {
+	outcome, err := retry.Do(ctx, retry.PolicyForTimeout(m.retryPolicy, timeout), command, func(attemptCtx context.Context) error {
 		var runErr error
 		result, runErr = m.run(attemptCtx, op, timeout, path, args, meta)
 		return runErr
