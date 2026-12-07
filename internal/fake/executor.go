@@ -105,10 +105,24 @@ func (e *Executor) Run(ctx context.Context, cmd executor.Command) (*executor.Res
 		return result(cmd, policyOutput(e.Host, target, pkgs), 0, ""), nil
 
 	case executor.OpAptSimulate:
+		specs := strings.Split(cmd.Meta["packages"], ",")
+		allowHeld := containsArg(cmd.Args, "--allow-change-held-packages")
+		for _, spec := range specs {
+			name, _, _ := strings.Cut(spec, "=")
+			if e.Host.Holds[name] && !allowHeld {
+				return result(cmd, "", 100, "E: Held packages were changed and -y was used without --allow-change-held-packages."), nil
+			}
+		}
 		return result(cmd, "Inst kubeadm [1.34.13-1.1] (Simulation)", 0, ""), nil
 
 	case executor.OpAptInstall:
 		specs := strings.Split(cmd.Meta["packages"], ",")
+		for _, spec := range specs {
+			name, _, _ := strings.Cut(spec, "=")
+			if e.Host.Holds[name] {
+				return result(cmd, "", 100, "E: held package "+name+" cannot be changed"), nil
+			}
+		}
 		for _, spec := range specs {
 			name, ver, ok := strings.Cut(spec, "=")
 			if !ok {
@@ -210,6 +224,15 @@ func (e *Executor) FetchFile(ctx context.Context, remotePath, localPath string) 
 		return err
 	}
 	return os.WriteFile(localPath, []byte(content), 0o600)
+}
+
+func containsArg(args []string, want string) bool {
+	for _, arg := range args {
+		if arg == want {
+			return true
+		}
+	}
+	return false
 }
 
 func result(cmd executor.Command, stdout string, code int, stderr string) *executor.Result {
