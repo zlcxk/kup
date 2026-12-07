@@ -18,14 +18,15 @@ type Kubectl struct {
 	exec       executor.Executor
 	kubeconfig string
 	kubeCtx    string
-	log        *slog.Logger
+	log         *slog.Logger
+	retryPolicy retry.Policy
 }
 
 func NewKubectl(ex executor.Executor, kubeconfig, kubeContext string, log *slog.Logger) *Kubectl {
 	if log == nil {
 		log = slog.Default()
 	}
-	return &Kubectl{exec: ex, kubeconfig: kubeconfig, kubeCtx: kubeContext, log: log}
+	return &Kubectl{exec: ex, kubeconfig: kubeconfig, kubeCtx: kubeContext, log: log, retryPolicy: retry.ObservationPolicy}
 }
 
 // KubeContext returns the configured context name (may be empty).
@@ -70,15 +71,14 @@ func (k *Kubectl) run(ctx context.Context, timeout, requestTimeout time.Duration
 	return res, nil
 }
 
-
- // runReadOnly retries only explicitly read-only kubectl observations. Mutating
+// runReadOnly retries only explicitly read-only kubectl observations. Mutating
  // commands continue to use run() and are never automatically replayed.
 func (k *Kubectl) runReadOnly(ctx context.Context, timeout, requestTimeout time.Duration, op executor.Op, args ...string) (*executor.Result, error) {
 	command := "kubectl " + strings.Join(args, " ")
 	var result *executor.Result
 	outcome, err := retry.Do(
 		ctx,
-		retry.ObservationPolicy,
+		k.retryPolicy,
 		command,
 		func(attemptCtx context.Context) error {
 			var runErr error
