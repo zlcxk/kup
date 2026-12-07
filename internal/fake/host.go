@@ -34,6 +34,9 @@ type Host struct {
 
 	RepoVersions map[string]bool // upstream versions available in the target minor repo
 	RepoLine     string
+	// SimulatedChanges are extra apt-get -s transaction lines used to model
+	// dependencies that APT would change beyond the requested package set.
+	SimulatedChanges []string
 
 	KubeadmVersion        string
 	APIServerVersion      string
@@ -96,11 +99,12 @@ func (h *Host) IsControlPlane() bool {
 
 func (h *Host) holds() string {
 	var held []string
-	for _, p := range []string{"kubeadm", "kubelet", "kubectl"} {
-		if h.Holds[p] {
+	for p, isHeld := range h.Holds {
+		if isHeld {
 			held = append(held, p)
 		}
 	}
+	sort.Strings(held)
 	return strings.Join(held, "\n")
 }
 
