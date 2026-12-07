@@ -142,8 +142,8 @@ func (s *Stacked) etcdctl(ctx context.Context, pod string, args ...string) (stri
 		"/usr/local/bin/etcdctl",
 		"--endpoints=https://127.0.0.1:2379",
 		"--cacert=" + etcdCAFile,
-		"--cert=" + etcdServerCert,
-		"--key=" + etcdServerKey,
+		"--cert=" + etcdCertDir + "/healthcheck-client.crt",
+		"--key=" + etcdCertDir + "/healthcheck-client.key",
 	}
 	argv = append(argv, args...)
 	res, err := s.cluster.ExecInPod(ctx, etcdSnapshotPodNS, pod, argv)
@@ -228,262 +228,264 @@ func applyMemberNames(members []Member, listOut string) error {
 	return nil
 }
 
-type podCommandRunner interface {
-	ExecInPodWithTimeout(ctx context.Context, namespace, pod string, argv []string, timeout time.Duration) (*executor.Result, error)
-}
-
-// UncertainSnapshotError means kubectl lost confirmation while etcdctl may
-// still be writing the snapshot. The remote file is deliberately left in
-// place; an operator must reconcile it before retrying.
+// UncertainSnapshotError means SSH lost confirmation while a remote etcd
+// command may still be running. Do not retry automatically or remove its file.
 type UncertainSnapshotError struct {
-	ContainerPath string
-	HostPath      string
-	Cause         error
+	RemotePath string
+	Cause      error
 }
 
 func (e *UncertainSnapshotError) Error() string {
-	return fmt.Sprintf("etcd snapshot outcome is uncertain; remote temporary file may still be in use (container path %s, host path %s): %v",
-		e.ContainerPath, e.HostPath, e.Cause)
+	return fmt.Sprintf("etcd snapshot outcome is uncertain; remote process may still be running and temporary file is retained at %s: %v",
+		e.RemotePath, e.Cause)
 }
 
 func (e *UncertainSnapshotError) Unwrap() error { return e.Cause }
 
-// Snapshot uses the etcdctl/etcdutl binaries in the existing etcd static Pod.
-// The snapshot is written into a writable hostPath already mounted as the
-// etcd data directory, fetched from the node over SSH, and removed after the
-// local copy has been verified. This avoids kubectl cp (and its tar dependency)
-// and does not require etcd clients on the host.
+var (
+	etcdctlVersionRE = regexp.MustCompile(`(?m)^etcdctl version:\\s*v?([0-9]+\\.[0-9]+\\.[0-9]+)`)
+	etcdutlVersionRE = regexp.MustCompile(`(?m)^etcdutl version:\\s*v?([0-9]+\\.[0-9]+\\.[0-9]+)`)
+)
+
+// Snapshot runs etcdctl directly on a healthy control-plane host over SSH.
+// The node-local file is transferred to kup's backup directory and removed
+// from the node only after the local copy has passed SHA256/size verification.
 func (s *Stacked) Snapshot(ctx context.Context, destDir, stage string) (*Snapshot, error) {
-	pod, err := s.etcdPod(ctx)
+	health, err := s.Health(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("check etcd health before snapshot: %w", err)
+	}
+	if err := health.Ready(); err != nil {
+		return nil, fmt.Errorf("etcd is not ready for snapshot: %w", err)
+	}
+	member, node, err := s.snapshotMember(health)
 	if err != nil {
 		return nil, err
-	}
-	node := strings.TrimPrefix(pod, "etcd-")
-	if node == pod {
-		return nil, fmt.Errorf("unexpected etcd Pod name %q", pod)
 	}
 
 	ex, ok := s.execs[node]
 	if !ok {
-		return nil, fmt.Errorf("no executor for control plane node %s", node)
+		return nil, fmt.Errorf("no executor for healthy control-plane node %s", node)
 	}
 	fetcher, ok := ex.(executor.FileFetcher)
 	if !ok {
-		return nil, fmt.Errorf("executor for control plane node %s cannot fetch files over SSH", node)
-	}
-	runner, ok := s.cluster.(podCommandRunner)
-	if !ok {
-		return nil, fmt.Errorf("cluster client does not support configurable Pod exec timeouts required for etcd snapshot")
+		return nil, fmt.Errorf("executor for control-plane node %s cannot transfer snapshot files", node)
 	}
 
-	podJSON, err := s.cluster.GetJSON(ctx, "pod", "-n", etcdSnapshotPodNS, pod)
+	etcdctlVersion, etcdutlVersion, err := probeHostSnapshotTools(ctx, ex)
 	if err != nil {
-		return nil, fmt.Errorf("inspect etcd Pod %s volume mounts: %w", pod, err)
+		return nil, fmt.Errorf("snapshot tools on %s: %w", node, err)
 	}
-	containerDir, hostDir, err := snapshotDataDirs(podJSON)
-	if err != nil {
-		return nil, fmt.Errorf("resolve etcd data hostPath for Pod %s: %w", pod, err)
+	if !sameEtcdMinor(etcdctlVersion, member.Version) {
+		return nil, fmt.Errorf("host etcdctl version %s does not match running etcd %s on node %s", etcdctlVersion, member.Version, node)
+	}
+	statusTool := "etcdutl"
+	if etcdutlVersion != "" {
+		if !sameEtcdMinor(etcdutlVersion, member.Version) {
+			return nil, fmt.Errorf("host etcdutl version %s does not match running etcd %s on node %s", etcdutlVersion, member.Version, node)
+		}
+	} else {
+		// etcdctl snapshot status is deprecated in etcd 3.5 and removed in 3.6.
+		// Permit its use only when the running cluster is known to be 3.5.x.
+		if !strings.HasPrefix(strings.TrimPrefix(member.Version, "v"), "3.5.") {
+			return nil, fmt.Errorf("host has no etcdutl; etcdctl snapshot status fallback is supported only with etcd 3.5.x (server is %s)", member.Version)
+		}
+		statusTool = "etcdctl-snapshot-status"
 	}
 
 	if err := os.MkdirAll(destDir, 0o700); err != nil {
 		return nil, fmt.Errorf("create snapshot destination: %w", err)
 	}
-
 	ts := time.Now().UTC()
-	fileName := fmt.Sprintf("kup-snapshot-%d.db", ts.UnixNano())
-	containerPath := path.Join(containerDir, fileName)
-	hostPath := path.Join(hostDir, fileName)
+	fileName := fmt.Sprintf("kup-etcd-snapshot-%d.db", ts.UnixNano())
+	remotePath := "/var/tmp/" + fileName
 	localName := fmt.Sprintf("etcd-%s-%s.db", sanitizeStage(stage), ts.Format("20060102T150405Z"))
 	localPath := filepath.Join(destDir, localName)
 	partialPath := localPath + ".partial"
 
-	if err := checkSnapshotSpace(ctx, ex, hostDir); err != nil {
-		return nil, fmt.Errorf("etcd snapshot storage precheck on %s failed: %w", node, err)
+	if member.DBSize <= 0 {
+		return nil, fmt.Errorf("etcd member %s reported an invalid database size %d; cannot estimate snapshot storage", node, member.DBSize)
+	}
+	if err := checkSnapshotSpace(ctx, ex, member.DBSize); err != nil {
+		return nil, fmt.Errorf("snapshot storage precheck on %s failed: %w", node, err)
 	}
 
-	etcdctl := []string{
-		"/usr/local/bin/etcdctl",
-		"--endpoints=https://127.0.0.1:2379",
-		"--cacert=" + etcdCAFile,
-		"--cert=" + etcdCertDir + "/healthcheck-client.crt",
-		"--key=" + etcdCertDir + "/healthcheck-client.key",
-	}
-	saveArgs := append(append([]string{}, etcdctl...), "snapshot", "save", containerPath)
-	_, saveErr := runner.ExecInPodWithTimeout(ctx, etcdSnapshotPodNS, pod, saveArgs, s.timeout)
+	saveScript := `set -eu
+umask 077
+ETCDCTL="$(command -v etcdctl)" || { echo "etcdctl not found in PATH" >&2; exit 127; }
+ETCDCTL_API=3 "$ETCDCTL" --endpoints=https://127.0.0.1:2379 --cacert=` + executor.QuotePOSIX(etcdCAFile) +
+		` --cert=` + executor.QuotePOSIX(etcdCertDir+"/healthcheck-client.crt") +
+		` --key=` + executor.QuotePOSIX(etcdCertDir+"/healthcheck-client.key") +
+		` snapshot save "$1"
+`
+	saveRes, saveErr := ex.Run(ctx, executor.Command{
+		Op: executor.OpEtcdctl, Path: "/bin/sh",
+		Args: []string{"-c", saveScript, "kup", remotePath},
+		Timeout: s.timeout, Meta: map[string]string{"purpose": "snapshot-save", "path": remotePath},
+	})
 	if saveErr != nil {
-		if isUncertainPodCommand(saveErr) {
-			return nil, &UncertainSnapshotError{ContainerPath: containerPath, HostPath: hostPath, Cause: saveErr}
+		if isUncertainRemoteCommand(saveErr) {
+			return nil, &UncertainSnapshotError{RemotePath: remotePath, Cause: saveErr}
 		}
-		return nil, fmt.Errorf("create etcd snapshot on %s: %w", node, saveErr)
+		return nil, fmt.Errorf("run etcdctl snapshot save on %s: %w", node, saveErr)
+	}
+	if !saveRes.OK() {
+		_ = removeRemoteFile(ctx, ex, remotePath)
+		return nil, fmt.Errorf("etcdctl snapshot save on %s failed (exit %d): %s", node, saveRes.ExitCode, strings.TrimSpace(saveRes.Stderr))
 	}
 
-	// From this point onward etcdctl has exited, so the hostPath file is stable.
-	// Always try to remove it on a known-completion failure.
 	cleaned := false
 	keepRemote := false
 	defer func() {
-		if !cleaned && !keepRemote {
-			cleanupCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-			defer cancel()
-			if cleanupErr := removeRemoteFile(cleanupCtx, ex, hostPath); cleanupErr != nil {
-				s.log.Warn("failed to remove temporary etcd snapshot from node", "node", node, "path", hostPath, "error", cleanupErr)
-			}
-		}
 		_ = os.Remove(partialPath)
+		if cleaned || keepRemote {
+			return
+		}
+		cleanupCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		if cleanupErr := removeRemoteFile(cleanupCtx, ex, remotePath); cleanupErr != nil {
+			s.log.Warn("failed to remove temporary etcd snapshot from control-plane host", "node", node, "path", remotePath, "error", cleanupErr)
+		}
 	}()
 
-	verifyArgs := []string{"/usr/local/bin/etcdutl", "snapshot", "status", "--write-out=json", containerPath}
-	verify, err := s.cluster.ExecInPod(ctx, etcdSnapshotPodNS, pod, verifyArgs)
-	if err != nil {
-		if isUncertainPodCommand(err) {
-			keepRemote = true
-			return nil, &UncertainSnapshotError{ContainerPath: containerPath, HostPath: hostPath, Cause: err}
-		}
-		return nil, fmt.Errorf("verify etcd snapshot on %s: %w", node, err)
+	statusScript := `set -eu
+SNAPSHOT="$1"
+if ETCDUTL="$(command -v etcdutl 2>/dev/null)" && [ -n "$ETCDUTL" ]; then
+  exec "$ETCDUTL" --write-out=json snapshot status "$SNAPSHOT"
+fi
+ETCDCTL="$(command -v etcdctl)"
+ETCDCTL_API=3 "$ETCDCTL" --write-out=json snapshot status "$SNAPSHOT"
+`
+	if statusTool == "etcdutl" {
+		statusScript = `set -eu
+ETCDUTL="$(command -v etcdutl)"
+exec "$ETCDUTL" --write-out=json snapshot status "$1"
+`
 	}
-	if err := validateSnapshotStatus(verify.Stdout); err != nil {
-		return nil, fmt.Errorf("etcd snapshot verification on %s failed: %w", node, err)
+	statusRes, statusErr := ex.Run(ctx, executor.Command{
+		Op: executor.OpEtcdctl, Path: "/bin/sh",
+		Args: []string{"-c", statusScript, "kup", remotePath},
+		Timeout: 2 * time.Minute, Meta: map[string]string{"purpose": "snapshot-status", "path": remotePath},
+	})
+	if statusErr != nil {
+		if isUncertainRemoteCommand(statusErr) {
+			keepRemote = true
+			return nil, &UncertainSnapshotError{RemotePath: remotePath, Cause: statusErr}
+		}
+		return nil, fmt.Errorf("run %s snapshot status on %s: %w", statusTool, node, statusErr)
+	}
+	if !statusRes.OK() {
+		return nil, fmt.Errorf("%s snapshot status on %s failed (exit %d): %s", statusTool, node, statusRes.ExitCode, strings.TrimSpace(statusRes.Stderr))
+	}
+	if err := validateSnapshotStatus(statusRes.Stdout); err != nil {
+		return nil, fmt.Errorf("%s snapshot verification on %s failed: %w", statusTool, node, err)
 	}
 
-	remoteSHA, remoteSize, err := remoteFileInfo(ctx, ex, hostPath)
+	remoteSHA, remoteSize, err := remoteFileInfo(ctx, ex, remotePath)
 	if err != nil {
-		return nil, fmt.Errorf("inspect snapshot on node %s: %w", node, err)
+		return nil, fmt.Errorf("inspect snapshot on %s: %w", node, err)
 	}
-	if remoteSize == 0 {
-		return nil, fmt.Errorf("snapshot on node %s is empty", node)
+	if remoteSize <= 0 {
+		return nil, fmt.Errorf("snapshot on %s is empty", node)
 	}
-	if err := fetcher.FetchFile(ctx, hostPath, partialPath); err != nil {
-		return nil, fmt.Errorf("fetch etcd snapshot from node %s: %w (temporary source: %s; cleanup will be attempted)", node, err, hostPath)
+	if err := fetcher.FetchFile(ctx, remotePath, partialPath); err != nil {
+		return nil, fmt.Errorf("transfer etcd snapshot from %s: %w", node, err)
 	}
 	localSHA, localSize, err := localFileInfo(partialPath)
 	if err != nil {
-		return nil, fmt.Errorf("verify transferred snapshot file: %w", err)
+		return nil, fmt.Errorf("verify transferred snapshot: %w", err)
 	}
 	if localSHA != remoteSHA || localSize != remoteSize {
-		return nil, fmt.Errorf("etcd snapshot checksum/size mismatch after transfer: remote=%s/%d local=%s/%d (temporary source: %s; cleanup will be attempted)",
-			remoteSHA, remoteSize, localSHA, localSize, hostPath)
+		return nil, fmt.Errorf("snapshot checksum/size mismatch: remote=%s/%d local=%s/%d", remoteSHA, remoteSize, localSHA, localSize)
 	}
 	if err := os.Rename(partialPath, localPath); err != nil {
-		return nil, fmt.Errorf("finalize transferred etcd snapshot: %w", err)
+		return nil, fmt.Errorf("finalize local etcd snapshot: %w", err)
 	}
 
-	if err := removeRemoteFile(ctx, ex, hostPath); err != nil {
-		return nil, fmt.Errorf("snapshot is verified and copied to %s, but temporary node file %s could not be removed; upgrade is blocked: %w",
-			localPath, hostPath, err)
+	if err := removeRemoteFile(ctx, ex, remotePath); err != nil {
+		s.log.Warn("verified etcd snapshot was copied locally but temporary host file could not be removed", "node", node, "path", remotePath, "error", err)
+	} else {
+		cleaned = true
 	}
-	cleaned = true
 
 	return &Snapshot{
 		Path: localPath, SHA256: localSHA, Size: localSize,
-		TakenAt: ts, Node: node, Verified: true, Tool: "etcdutl",
+		TakenAt: ts, Node: node, Verified: true,
+		Tool: fmt.Sprintf("etcdctl %s + %s", etcdctlVersion, statusTool),
 	}, nil
 }
 
-type etcdPodVolumeSpec struct {
-	Spec struct {
-		Containers []struct {
-			Name         string
-			Command      []string
-			Args         []string
-			VolumeMounts []struct {
-				Name      string
-				MountPath string
-				ReadOnly  bool
-			}
-		}
-		Volumes []struct {
-			Name     string
-			HostPath *struct {
-				Path string
-				Type string
-			}
+func (s *Stacked) snapshotMember(health *Health) (Member, string, error) {
+	// Prefer a healthy leader; otherwise use the first healthy member in the
+	// inventory order. A snapshot only needs one healthy endpoint.
+	for _, node := range s.cpNodes {
+		member, found := health.MemberOnNode(node)
+		if found && member.Healthy && member.IsLeader {
+			return member, node, nil
 		}
 	}
+	for _, node := range s.cpNodes {
+		member, found := health.MemberOnNode(node)
+		if found && member.Healthy {
+			return member, node, nil
+		}
+	}
+	return Member{}, "", fmt.Errorf("no healthy stacked-etcd member is available for snapshot")
 }
 
-// snapshotDataDirs maps the etcd container's configured data directory to a
-// writable hostPath mount. It never assumes that container and host paths are
-// identical unless the Pod spec explicitly says so.
-func snapshotDataDirs(podJSON []byte) (containerDir, hostDir string, err error) {
-	var pod etcdPodVolumeSpec
-	if err := json.Unmarshal(podJSON, &pod); err != nil {
-		return "", "", fmt.Errorf("parse Pod JSON: %w", err)
+func probeHostSnapshotTools(ctx context.Context, ex executor.Executor) (etcdctlVersion, etcdutlVersion string, err error) {
+	script := `set -eu
+for file in ` + executor.QuotePOSIX(etcdCAFile) + " " +
+		executor.QuotePOSIX(etcdCertDir+"/healthcheck-client.crt") + " " +
+		executor.QuotePOSIX(etcdCertDir+"/healthcheck-client.key") + `; do
+  [ -r "$file" ] || { echo "required etcd client credential is not readable: $file" >&2; exit 1; }
+done
+ETCDCTL="$(command -v etcdctl)" || { echo "etcdctl not found in PATH" >&2; exit 127; }
+"$ETCDCTL" version
+if ETCDUTL="$(command -v etcdutl 2>/dev/null)"; then
+  "$ETCDUTL" version
+fi
+`
+	res, err := ex.Run(ctx, executor.Command{Op: executor.OpEtcdctl, Path: "/bin/sh", Args: []string{"-c", script}, Timeout: 30 * time.Second, Meta: map[string]string{"purpose": "snapshot-tool-probe"}})
+	if err != nil {
+		return "", "", err
 	}
-	var etcdContainer *struct {
-		Name         string
-		Command      []string
-		Args         []string
-		VolumeMounts []struct {
-			Name      string
-			MountPath string
-			ReadOnly  bool
-		}
+	if !res.OK() {
+		return "", "", fmt.Errorf("host etcd tool/credential probe failed (exit %d): %s", res.ExitCode, strings.TrimSpace(res.Stderr))
 	}
-	for i := range pod.Spec.Containers {
-		if pod.Spec.Containers[i].Name == "etcd" {
-			etcdContainer = &pod.Spec.Containers[i]
-			break
-		}
+	output := res.Stdout + "\n" + res.Stderr
+	m := etcdctlVersionRE.FindStringSubmatch(output)
+	if m == nil {
+		return "", "", fmt.Errorf("cannot parse host etcdctl version from output %q", strings.TrimSpace(output))
 	}
-	if etcdContainer == nil {
-		return "", "", fmt.Errorf("Pod has no container named etcd")
+	etcdctlVersion = m[1]
+	if m := etcdutlVersionRE.FindStringSubmatch(output); m != nil {
+		etcdutlVersion = m[1]
 	}
-	dataDir := etcdDataDir(etcdContainer.Command, etcdContainer.Args)
-	volumeHostPaths := make(map[string]string, len(pod.Spec.Volumes))
-	for _, volume := range pod.Spec.Volumes {
-		if volume.HostPath != nil {
-			volumeHostPaths[volume.Name] = volume.HostPath.Path
-		}
-	}
-	for _, mount := range etcdContainer.VolumeMounts {
-		if mount.ReadOnly || !path.IsAbs(mount.MountPath) {
-			continue
-		}
-		mountPath := path.Clean(mount.MountPath)
-		rel := ""
-		switch {
-		case dataDir == mountPath:
-			rel = "."
-		case mountPath == "/":
-			rel = strings.TrimPrefix(dataDir, "/")
-		case strings.HasPrefix(dataDir, mountPath+"/"):
-			rel = strings.TrimPrefix(dataDir, mountPath+"/")
-		default:
-			continue
-		}
-		hostMount, ok := volumeHostPaths[mount.Name]
-		if !ok || !path.IsAbs(hostMount) {
-			continue
-		}
-		hostDataDir := path.Clean(path.Join(hostMount, rel))
-		if !path.IsAbs(hostDataDir) || hostDataDir == "/" {
-			continue
-		}
-		return dataDir, hostDataDir, nil
-	}
-	return "", "", fmt.Errorf("no writable hostPath volume covers etcd data directory %s", dataDir)
+	return etcdctlVersion, etcdutlVersion, nil
 }
 
-func etcdDataDir(command, args []string) string {
-	all := append(append([]string{}, command...), args...)
-	for i := 0; i < len(all); i++ {
-		switch {
-		case strings.HasPrefix(all[i], "--data-dir="):
-			if value := strings.TrimPrefix(all[i], "--data-dir="); value != "" {
-				return path.Clean(value)
-			}
-		case all[i] == "--data-dir" && i+1 < len(all):
-			return path.Clean(all[i+1])
-		}
-	}
-	return "/var/lib/etcd"
+func sameEtcdMinor(a, b string) bool {
+	a = strings.TrimPrefix(strings.TrimSpace(a), "v")
+	b = strings.TrimPrefix(strings.TrimSpace(b), "v")
+	pa, pb := strings.Split(a, "."), strings.Split(b, ".")
+	return len(pa) >= 2 && len(pb) >= 2 && pa[0] == pb[0] && pa[1] == pb[1]
 }
 
-func checkSnapshotSpace(ctx context.Context, ex executor.Executor, hostDir string) error {
-	dbPath := path.Join(hostDir, "member", "snap", "db")
-	script := fmt.Sprintf("set -eu; db_bytes=$(stat -c %%s -- %s); available_kb=$(df -Pk -- %s | awk 'END {print $4}'); required_kb=$(( (db_bytes + db_bytes / 5 + 1023) / 1024 )); printf 'etcd_db_bytes=%%s available_kb=%%s required_kb=%%s\\n' \"$db_bytes\" \"$available_kb\" \"$required_kb\"; [ \"$available_kb\" -ge \"$required_kb\" ] || { echo 'insufficient free space for snapshot plus 20%% reserve' >&2; exit 1; }",
-		executor.QuotePOSIX(dbPath), executor.QuotePOSIX(hostDir))
-	res, err := ex.Run(ctx, executor.Command{Op: executor.OpProbe, Path: "/bin/sh", Args: []string{"-c", script}, Timeout: 30 * time.Second})
+func checkSnapshotSpace(ctx context.Context, ex executor.Executor, dbSize int64) error {
+	if dbSize <= 0 {
+		return fmt.Errorf("invalid etcd database size %d", dbSize)
+	}
+	requiredBytes := dbSize + dbSize/5
+	requiredKB := (requiredBytes + 1023) / 1024
+	script := `set -eu
+available_kb="$(df -Pk /var/tmp | awk 'END {print $4}')"
+case "$available_kb" in
+  ''|*[!0-9]*) echo "cannot determine free space on /var/tmp" >&2; exit 1 ;;
+esac
+[ "$available_kb" -ge "$1" ] || { echo "insufficient /var/tmp space: available ${available_kb}KB, required ${1}KB (includes 20% reserve)" >&2; exit 1; }
+`
+	res, err := ex.Run(ctx, executor.Command{Op: executor.OpProbe, Path: "/bin/sh", Args: []string{"-c", script, "kup", strconv.FormatInt(requiredKB, 10)}, Timeout: 30 * time.Second, Meta: map[string]string{"purpose": "snapshot-space", "required_kb": strconv.FormatInt(requiredKB, 10)}})
 	if err != nil {
 		return err
 	}
@@ -517,7 +519,7 @@ func remoteFileInfo(ctx context.Context, ex executor.Executor, remotePath string
 }
 
 func removeRemoteFile(ctx context.Context, ex executor.Executor, remotePath string) error {
-	res, err := ex.Run(ctx, executor.Command{Op: executor.OpGeneric, Path: "/bin/rm", Args: []string{"-f", "--", remotePath}, Timeout: 30 * time.Second})
+	res, err := ex.Run(ctx, executor.Command{Op: executor.OpGeneric, Path: "/bin/rm", Args: []string{"-f", "--", remotePath}, Timeout: 30 * time.Second, Meta: map[string]string{"purpose": "snapshot-cleanup", "path": remotePath}})
 	if err != nil {
 		return err
 	}
@@ -527,9 +529,10 @@ func removeRemoteFile(ctx context.Context, ex executor.Executor, remotePath stri
 	return nil
 }
 
-func isUncertainPodCommand(err error) bool {
+func isUncertainRemoteCommand(err error) bool {
+	var uncertain *executor.RemoteExecutionUncertainError
 	var timeout *executor.TimeoutError
-	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.As(err, &timeout)
+	return errors.As(err, &uncertain) || errors.As(err, &timeout) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
 }
 
 // validateSnapshotStatus requires structured etcdutl JSON. Table text is
