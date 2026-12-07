@@ -11,6 +11,7 @@ import (
 	"k8s-upgrade/internal/cluster"
 	"k8s-upgrade/internal/executor"
 	"k8s-upgrade/internal/repository"
+	"k8s-upgrade/internal/retry"
 	"k8s-upgrade/internal/state"
 )
 
@@ -307,8 +308,12 @@ func kubeletRestartedStep() Step {
 				if err == nil && active {
 					return nil
 				}
+				if err != nil && !retry.IsTransientObservation(err) &&
+					!errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, context.Canceled) {
+					return fmt.Errorf("cannot determine kubelet state after restart: %w", err)
+				}
 				if time.Now().After(deadline) {
-					return fmt.Errorf("kubelet did not become active after restart")
+					return fmt.Errorf("kubelet did not become active after restart (last observation error: %v)", err)
 				}
 				select {
 				case <-c.Ctx.Done():
