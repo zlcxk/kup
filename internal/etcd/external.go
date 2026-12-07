@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"k8s-upgrade/internal/executor"
+	"k8s-upgrade/internal/retry"
 )
 
 // ExternalOptions describes an externally managed etcd cluster. All paths are
@@ -83,9 +84,31 @@ func (e *External) run(ctx context.Context, timeout time.Duration, args []string
 	return res, nil
 }
 
+func (e *External) runReadOnly(ctx context.Context, timeout time.Duration, args []string) (*executor.Result, error) {
+	command := "etcdctl " + strings.Join(args, " ")
+	var result *executor.Result
+	outcome, err := retry.Do(ctx, retry.ObservationPolicy, command, func(attemptCtx context.Context) error {
+		var runErr error
+		result, runErr = e.run(attemptCtx, timeout, args)
+		return runErr
+	}, retry.IsTransientObservation, func(event retry.Event) {
+		e.log.Warn("transient read-only etcd observation failure; retrying",
+			"command", command, "attempt", event.Attempt, "next_attempt", event.Attempt+1,
+			"delay", event.Delay, "error", event.Err)
+	})
+	if err != nil {
+		return result, err
+	}
+	if outcome.Attempts > 1 {
+		e.log.Info("external etcd observation recovered", "command", command,
+			"attempts", outcome.Attempts, "duration", outcome.Elapsed.Round(time.Millisecond))
+	}
+	return result, nil
+}
+
 func (e *External) Health(ctx context.Context) (*Health, error) {
 	args := append(e.baseArgs(), "endpoint", "status", "--cluster", "-w", "json")
-	res, err := e.run(ctx, e.opts.Timeout, args)
+	res, err := e.runReadOnly(ctx, e.opts.Timeout, args)
 	if err != nil {
 		return nil, err
 	}
@@ -94,7 +117,7 @@ func (e *External) Health(ctx context.Context) (*Health, error) {
 		return nil, fmt.Errorf("parse external etcd status: %w", err)
 	}
 	listArgs := append(e.baseArgs(), "member", "list", "-w", "json")
-	if listRes, lerr := e.run(ctx, e.opts.Timeout, listArgs); lerr == nil {
+	if listRes, lerr := e.runReadOnly(ctx, e.opts.Timeout, listArgs); lerr == nil {
 		applyMemberNames(members, listRes.Stdout)
 	}
 	h := NewHealth(members, e.opts.RequireAll)
