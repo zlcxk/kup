@@ -218,6 +218,38 @@ func TestClusterNameMismatch(t *testing.T) {
 }
 
 
+func TestKubeconfigEndpointPolicyDefaultsAndOverride(t *testing.T) {
+	dir := t.TempDir()
+	inv := writeFile(t, dir, "inventory.yaml", baseInvYAML())
+
+	defaultEnv := writeFile(t, dir, ".env-default", baseEnv())
+	rt, err := Load(defaultEnv, inv)
+	if err != nil {
+		t.Fatalf("Load default endpoint policy: %v", err)
+	}
+	if got := rt.Config.Cluster.KubeconfigEndpointPolicy; got != EndpointPolicyHARequired {
+		t.Fatalf("default endpoint policy=%q, want %q", got, EndpointPolicyHARequired)
+	}
+
+	overrideEnv := writeFile(t, dir, ".env-override", baseEnv()+"KUBECONFIG_ENDPOINT_POLICY=allow-direct-control-plane\n")
+	rt, err = Load(overrideEnv, inv)
+	if err != nil {
+		t.Fatalf("Load explicit degraded endpoint policy: %v", err)
+	}
+	if got := rt.Config.Cluster.KubeconfigEndpointPolicy; got != EndpointPolicyAllowDirectControlPlane {
+		t.Fatalf("override endpoint policy=%q, want %q", got, EndpointPolicyAllowDirectControlPlane)
+	}
+}
+
+func TestInvalidKubeconfigEndpointPolicyRejected(t *testing.T) {
+	dir := t.TempDir()
+	env := writeFile(t, dir, ".env", baseEnv()+"KUBECONFIG_ENDPOINT_POLICY=force\n")
+	inv := writeFile(t, dir, "inventory.yaml", baseInvYAML())
+	if _, err := Load(env, inv); err == nil || !strings.Contains(err.Error(), "KUBECONFIG_ENDPOINT_POLICY") {
+		t.Fatalf("invalid endpoint policy must be rejected, got %v", err)
+	}
+}
+
 func TestCooldownDefaultsAndOverrides(t *testing.T) {
 	dir := t.TempDir()
 	inv := writeFile(t, dir, "inventory.yaml", baseInvYAML())
