@@ -281,3 +281,26 @@ func IsTransientObservation(err error) bool {
 	}
 	return false
 }
+
+
+// IsRetryableNodeObservation extends the normal read-only retry classifier for
+// Kubernetes Node reads. During control-plane restarts, an API server may
+// briefly return a stale RBAC Forbidden decision while its authorization
+// informers converge. Only the explicit get/list nodes denial is retried;
+// persistent authorization failures still exhaust the bounded retry budget
+// and are returned to the caller. Mutating requests must never use this
+// classifier.
+func IsRetryableNodeObservation(err error) bool {
+	if IsTransientObservation(err) {
+		return true
+	}
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	if !strings.Contains(msg, "(forbidden)") {
+		return false
+	}
+	return strings.Contains(msg, `cannot get resource "nodes"`) ||
+		strings.Contains(msg, `cannot list resource "nodes"`)
+}
