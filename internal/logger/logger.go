@@ -21,6 +21,7 @@ type Logger struct {
 	mu       sync.Mutex
 	dir      string
 	console  io.Writer
+	consoleMu *sync.Mutex
 	level    slog.Level
 	runFile  *os.File
 	nodeFile map[string]*os.File
@@ -43,12 +44,13 @@ func New(dir string, console io.Writer, level slog.Level) (*Logger, error) {
 	l := &Logger{
 		dir:      dir,
 		console:  console,
+		consoleMu: &sync.Mutex{},
 		level:    level,
 		runFile:  runFile,
 		nodeFile: map[string]*os.File{},
 	}
 	l.global = slog.New(newTee(
-		newRedacting(newConsoleHandler(console, level, dir)),
+		newRedacting(newConsoleHandler(console, level, l.consoleMu)),
 		newRedacting(slog.NewJSONHandler(runFile, &slog.HandlerOptions{Level: slog.LevelDebug})),
 	))
 	return l, nil
@@ -73,7 +75,7 @@ func (l *Logger) Node(name string) *slog.Logger {
 		l.nodeFile[name] = f
 	}
 	return slog.New(newTee(
-		newRedacting(newConsoleHandler(l.console, l.level, l.dir)),
+		newRedacting(newConsoleHandler(l.console, l.level, l.consoleMu)),
 		newRedacting(slog.NewJSONHandler(f, &slog.HandlerOptions{Level: slog.LevelDebug})),
 	)).With("node", name)
 }
@@ -114,8 +116,11 @@ type consoleHandler struct {
 	groups  []string
 }
 
-func newConsoleHandler(w io.Writer, level slog.Level, _ string) slog.Handler {
-	return consoleHandler{w: w, level: level, mu: &sync.Mutex{}}
+func newConsoleHandler(w io.Writer, level slog.Level, mu *sync.Mutex) slog.Handler {
+	if mu == nil {
+		mu = &sync.Mutex{}
+	}
+	return consoleHandler{w: w, level: level, mu: mu}
 }
 
 func (h consoleHandler) Enabled(_ context.Context, level slog.Level) bool {
