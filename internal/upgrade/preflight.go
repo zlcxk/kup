@@ -42,6 +42,7 @@ type Observation struct {
 	Packages       map[string]map[string]string
 	Checks         []health.Result
 	Risks          []string
+	ExecutionRecommendations []string
 }
 
 func (o *Observation) Blocking() []health.Result { return health.BlockingFailures(o.Checks) }
@@ -108,7 +109,9 @@ func Collect(ctx context.Context, rt *config.Runtime, target version.Version,
 
 	var checks []health.Result
 	checks = append(checks, inventoryChecks(rt, nodes)...)
-	checks = append(checks, endpointChecks(ctx, rt, nodes, obs.ServerEndpoint, obs.ServerEndpointError)...)
+	endpointResults := endpointChecks(ctx, rt, nodes, obs.ServerEndpoint, obs.ServerEndpointError, rt.Config.Cluster.KubeconfigEndpointPolicy)
+	checks = append(checks, endpointResults...)
+	obs.ExecutionRecommendations = executionRecommendations(endpointResults)
 
 	// Per-node facts, keyring and package resolution.
 	for _, n := range rt.Nodes {
@@ -180,6 +183,7 @@ func Collect(ctx context.Context, rt *config.Runtime, target version.Version,
 
 	obs.Checks = checks
 	obs.Risks = collectRisks(ctx, cl, rt)
+	obs.Risks = append(obs.Risks, obs.ExecutionRecommendations...)
 	return obs, nil
 }
 
@@ -225,7 +229,9 @@ func Observe(ctx context.Context, rt *config.Runtime, target version.Version,
 	engine := health.New(cl, rt.Config, target, log)
 	checks = append(checks, engine.ClusterChecks(ctx)...)
 	checks = append(checks, versionChecks(ctx, cl, rt, obs, false, target)...)
-	checks = append(checks, endpointChecks(ctx, rt, nodes, obs.ServerEndpoint, obs.ServerEndpointError)...)
+	endpointResults := endpointChecks(ctx, rt, nodes, obs.ServerEndpoint, obs.ServerEndpointError, rt.Config.Cluster.KubeconfigEndpointPolicy)
+	checks = append(checks, endpointResults...)
+	obs.ExecutionRecommendations = executionRecommendations(endpointResults)
 	if rt.Config.Etcd.HealthcheckRequired {
 		if etcdChecker == nil {
 			checks = append(checks, health.Result{ID: "etcd/health", Title: "etcd health", Status: health.NOT_CHECKED,
@@ -643,7 +649,7 @@ func inventoryChecks(rt *config.Runtime, nodes []cluster.Node) []health.Result {
 	return out
 }
 
-func endpointChecks(ctx context.Context, rt *config.Runtime, nodes []cluster.Node, endpoint, readErr string) []health.Result {
+func endpointChecks(ctx context.Context, rt *config.Runtime, nodes []cluster.Node, endpoint, readErr string, policy config.KubeconfigEndpointPolicy) []health.Result {
 	blocking := health.SeverityBlocking
 	result := func(status health.Status, detail string) []health.Result {
 		return []health.Result{{ID: "endpoint", Title: "Kubeconfig endpoint", Status: status, Severity: blocking, Detail: detail}}
@@ -660,8 +666,8 @@ func endpointChecks(ctx context.Context, rt *config.Runtime, nodes []cluster.Nod
 	}
 	host := strings.TrimSpace(u.Hostname())
 
-	// Apply the single-control-plane exception only after proving that the
-	// inventory and observed cluster agree on the complete control-plane set.
+	// Do not relax endpoint validation until the complete control-plane
+	// inventory has been proven consistent with the live cluster.
 	inventoryCP := map[string]bool{}
 	for _, n := range rt.Nodes {
 		if n.IsControlPlane() {
@@ -684,6 +690,21 @@ func endpointChecks(ctx context.Context, rt *config.Runtime, nodes []cluster.Nod
 	}
 	singleControlPlane := len(clusterCP) == 1
 
+	directResult := func(name, description string) []health.Result {
+		if singleControlPlane {
+			return result(health.PASS, fmt.Sprintf("%s; direct access is allowed for a single-control-plane cluster, but a stable API endpoint is recommended before adding control-plane nodes", description))
+		}
+		if policy == config.EndpointPolicyAllowDirectControlPlane {
+			return []health.Result{{
+				ID: "endpoint", Title: "Kubeconfig endpoint", Status: health.PASS,
+				Severity: health.SeverityWarning,
+				Detail: fmt.Sprintf("WARNING: %s; KUBECONFIG_ENDPOINT_POLICY=%q explicitly allows this degraded single-endpoint mode. The endpoint has no automatic failover.",
+					description, config.EndpointPolicyAllowDirectControlPlane),
+			}}
+		}
+		return result(health.FAIL, fmt.Sprintf("%s; multi-control-plane clusters require a stable API load balancer/VIP", description))
+	}
+
 	controlPlaneIPs := map[string]string{}
 	for _, n := range rt.Nodes {
 		if !n.IsControlPlane() {
@@ -693,10 +714,7 @@ func endpointChecks(ctx context.Context, rt *config.Runtime, nodes []cluster.Nod
 			controlPlaneIPs[ip.String()] = n.Name
 		}
 		if strings.EqualFold(host, n.Address) || strings.EqualFold(host, n.Name) {
-			if singleControlPlane {
-				return result(health.PASS, fmt.Sprintf("direct connection to the only control-plane node %s is allowed for a single-control-plane cluster; configure a stable API endpoint before adding control-plane nodes", n.Name))
-			}
-			return result(health.FAIL, fmt.Sprintf("kubeconfig points directly at control-plane node %s (%s); multi-control-plane clusters require a stable API load balancer/VIP", n.Name, host))
+			return directResult(n.Name, fmt.Sprintf("kubeconfig points directly at control-plane node %s (%s)", n.Name, host))
 		}
 	}
 	for _, n := range clusterCP {
@@ -705,17 +723,11 @@ func endpointChecks(ctx context.Context, rt *config.Runtime, nodes []cluster.Nod
 				controlPlaneIPs[ip.String()] = n.Name
 			}
 			if strings.EqualFold(host, n.InternalIP) {
-				if singleControlPlane {
-					return result(health.PASS, fmt.Sprintf("direct connection to the only control-plane node %s is allowed for a single-control-plane cluster; configure a stable API endpoint before adding control-plane nodes", n.Name))
-				}
-				return result(health.FAIL, fmt.Sprintf("kubeconfig points directly at control-plane node %s (%s); multi-control-plane clusters require a stable API load balancer/VIP", n.Name, host))
+				return directResult(n.Name, fmt.Sprintf("kubeconfig points directly at control-plane node %s (%s)", n.Name, host))
 			}
 		}
 		if strings.EqualFold(host, n.Name) {
-			if singleControlPlane {
-				return result(health.PASS, fmt.Sprintf("direct connection to the only control-plane node %s is allowed for a single-control-plane cluster; configure a stable API endpoint before adding control-plane nodes", n.Name))
-			}
-			return result(health.FAIL, fmt.Sprintf("kubeconfig points directly at control-plane node %s (%s); multi-control-plane clusters require a stable API load balancer/VIP", n.Name, host))
+			return directResult(n.Name, fmt.Sprintf("kubeconfig points directly at control-plane node %s (%s)", n.Name, host))
 		}
 	}
 
@@ -725,13 +737,29 @@ func endpointChecks(ctx context.Context, rt *config.Runtime, nodes []cluster.Nod
 	}
 	for _, ip := range endpointIPs {
 		if name, found := controlPlaneIPs[ip.String()]; found {
-			if singleControlPlane {
-				return result(health.PASS, fmt.Sprintf("endpoint %s resolves to the only control-plane node %s; direct access is allowed for a single-control-plane cluster, but a stable API endpoint is recommended before adding control-plane nodes", endpoint, name))
-			}
-			return result(health.FAIL, fmt.Sprintf("kubeconfig endpoint %s resolves to control-plane node %s (%s); multi-control-plane clusters require a stable API load balancer/VIP", endpoint, name, ip))
+			return directResult(name, fmt.Sprintf("kubeconfig endpoint %s resolves to control-plane node %s (%s)", endpoint, name, ip))
 		}
 	}
 	return result(health.PASS, endpoint)
+}
+
+// executionRecommendations turns an explicitly accepted degraded API endpoint
+// into concrete operator guidance. It is intentionally empty for ordinary HA
+// endpoints and for any endpoint check that still blocks preflight.
+func executionRecommendations(endpointResults []health.Result) []string {
+	for _, check := range endpointResults {
+		if check.ID != "endpoint" || check.Status != health.PASS || check.Severity != health.SeverityWarning {
+			continue
+		}
+		return []string{
+			check.Detail,
+			"All kup kubectl/API observations continue to use this one kubeconfig endpoint; kup does not automatically fail over to another control-plane node.",
+			"Before execution, verify SSH and out-of-band console access to the other control-plane nodes, and keep the verified etcd snapshot outside the cluster.",
+			"When the selected endpoint node restarts kube-apiserver, API operations may be temporarily unavailable. kup must wait for that same endpoint and the configured recovery health window to recover before continuing.",
+			"If the endpoint node does not recover within NODE_RECOVERY_TIMEOUT, kup stops. Restore a working endpoint and verify its TLS certificate SAN/connectivity before using resume; do not assume another API server is an interchangeable endpoint.",
+		}
+	}
+	return nil
 }
 
 func resolveEndpointIPs(ctx context.Context, host string) ([]net.IP, error) {
