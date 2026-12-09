@@ -136,6 +136,8 @@ func parseConfig(env map[string]string) (*Config, []string, []error) {
 	}
 	cfg.Cluster.Kubeconfig = ExpandHome(l.str("KUBECONFIG", "~/.kube/config"))
 	cfg.Cluster.KubeContext = l.str("KUBE_CONTEXT", "")
+	cfg.Cluster.KubeconfigEndpointPolicy = KubeconfigEndpointPolicy(
+		l.str("KUBECONFIG_ENDPOINT_POLICY", string(EndpointPolicyHARequired)))
 
 	cfg.SSH.User = l.str("SSH_USER", "root")
 	cfg.SSH.Port = l.int("SSH_PORT", 22)
