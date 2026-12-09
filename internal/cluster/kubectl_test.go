@@ -270,17 +270,18 @@ func TestParsePodsAcceptsGenericList(t *testing.T) {
 }
 
 type scriptedKubectlExecutor struct {
-	calls int
-	fail  error
-	stderr string
-	stdout string
+	calls   int
+	fail    error
+	failAll bool
+	stderr  string
+	stdout  string
 }
 
 func (e *scriptedKubectlExecutor) Describe() string { return "scripted-kubectl" }
 
 func (e *scriptedKubectlExecutor) Run(ctx context.Context, cmd executor.Command) (*executor.Result, error) {
 	e.calls++
-	if e.calls == 1 && e.fail != nil {
+	if e.fail != nil && (e.calls == 1 || e.failAll) {
 		return &executor.Result{Op: cmd.Op, ExitCode: 1, Stderr: e.stderr}, nil
 	}
 	return &executor.Result{Op: cmd.Op, ExitCode: 0, Stdout: e.stdout}, nil
@@ -328,6 +329,30 @@ func TestNodeRetriesForbiddenRBACObservationThenSucceeds(t *testing.T) {
 	}
 	if node.Name != "master01" || node.KubeletVersion != "v1.33.13" || !node.Ready {
 		t.Fatalf("unexpected node: %+v", node)
+	}
+}
+
+
+func TestNodeStopsAfterBoundedForbiddenRBACRetries(t *testing.T) {
+	ex := &scriptedKubectlExecutor{
+		fail: errors.New("forbidden"),
+		failAll: true,
+		stderr: `Error from server (Forbidden): nodes "master01" is forbidden: User "kubernetes-admin" cannot get resource "nodes" in API group "" at the cluster scope`,
+	}
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	k := NewKubectl(ex, "/tmp/kubeconfig", "", log)
+	k.retryPolicy = retry.Policy{MaxAttempts: 3, InitialDelay: time.Millisecond, MaxDelay: time.Millisecond}
+
+	_, err := k.Node(context.Background(), "master01")
+	var exhausted *retry.ExhaustedError
+	if !errors.As(err, &exhausted) {
+		t.Fatalf("expected bounded retry exhaustion, got %v", err)
+	}
+	if ex.calls != 3 || exhausted.Attempts != 3 {
+		t.Fatalf("kubectl calls=%d exhausted=%+v, want exactly 3 attempts", ex.calls, exhausted)
+	}
+	if !strings.Contains(err.Error(), "Forbidden") {
+		t.Fatalf("final error should preserve the authorization denial, got %v", err)
 	}
 }
 
