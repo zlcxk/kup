@@ -3,6 +3,7 @@ package upgrade_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"os"
@@ -87,6 +88,10 @@ func newHarnessChain(t *testing.T, baseline, expectedCurrent, chain, target stri
 		"K8S_REPO_BASE":            "https://mirror.example/kubernetes",
 		"KUBEADM_SKIP_PHASES":      "addon/kube-proxy",
 		"HEALTH_NAMESPACES":        "monitoring",
+		"CONTROL_PLANE_COOLDOWN":   "0s",
+		"WORKER_COOLDOWN":          "0s",
+		"NODE_RECOVERY_TIMEOUT":    "1m",
+		"NODE_RECOVERY_CHECK_INTERVAL": "1s",
 		"STATE_DIR":                t.TempDir(),
 		"LOG_DIR":                  t.TempDir(),
 		"ETCD_SNAPSHOT_DIR":        filepath.Join(t.TempDir(), "backups"),
@@ -308,7 +313,7 @@ func TestDrainFailureStopsAndDoesNotUncordon(t *testing.T) {
 
 func TestResumeAfterKubeletRestartFailure(t *testing.T) {
 	h := newHarness(t, func(env *fake.Env) {
-		env.Hosts["worker-1"].FailOps[executor.OpSystemctl] = "Job for kubelet.service failed"
+		env.Hosts["worker-1"].FailActions["restart"] = "Job for kubelet.service failed"
 	})
 	obs := h.preflight()
 	plan := h.plan(obs)
@@ -324,7 +329,7 @@ func TestResumeAfterKubeletRestartFailure(t *testing.T) {
 		t.Fatalf("apply count before resume = %d", got)
 	}
 
-	delete(h.hosts["worker-1"].FailOps, executor.OpSystemctl)
+	delete(h.hosts["worker-1"].FailActions, "restart")
 	mgr2, err := h.run(plan, mgr.Stage())
 	if err != nil {
 		t.Fatalf("resume: %v", err)
@@ -396,7 +401,7 @@ func TestUnknownDrainStateHalts(t *testing.T) {
 }
 
 func TestSnapshotFailureBlocksBeforeChanges(t *testing.T) {
-	h := newHarness(t, func(env *fake.Env) { env.FailSnapshot = true })
+	h := newHarness(t, func(env *fake.Env) { env.Hosts["cp-1"].FailEtcdSnapshot = true })
 	obs := h.preflight()
 	plan := h.plan(obs)
 	mgr, err := h.run(plan, h.newStage(plan, obs))
@@ -460,3 +465,105 @@ func TestRepositoryDriftAfterApprovalBlocks(t *testing.T) {
 		}
 	}
 }
+
+type uncertainOnceExecutor struct {
+	executor.Executor
+	op executor.Op
+	fired bool
+	attempts int
+}
+
+func (e *uncertainOnceExecutor) FetchFile(ctx context.Context, remotePath, localPath string) error {
+	fetcher, ok := e.Executor.(executor.FileFetcher)
+	if !ok {
+		return fmt.Errorf("wrapped executor does not support file fetching")
+	}
+	return fetcher.FetchFile(ctx, remotePath, localPath)
+}
+
+func (e *uncertainOnceExecutor) Run(ctx context.Context, cmd executor.Command) (*executor.Result, error) {
+	if cmd.Op == e.op {
+		e.attempts++
+		if !e.fired {
+			e.fired = true
+			// Simulate the remote command completing successfully while the
+			// SSH response is lost. The postcondition will now look satisfied.
+			res, err := e.Executor.Run(ctx, cmd)
+			if err != nil { return res, err }
+			return res, &executor.RemoteExecutionUncertainError{Cause: errors.New("simulated SSH disconnect")}
+		}
+	}
+	return e.Executor.Run(ctx, cmd)
+}
+
+func TestResumeDoesNotReplayUncertainKubeadmApply(t *testing.T) {
+	h := newHarness(t, nil)
+	obs := h.preflight()
+	plan := h.plan(obs)
+	st := h.newStage(plan, obs)
+
+	wrapped := &uncertainOnceExecutor{Executor: h.execs["cp-1"], op: executor.OpKubeadmApply}
+	h.execs["cp-1"] = wrapped
+
+	mgr, err := h.run(plan, st)
+	if err == nil {
+		t.Fatal("expected an uncertain remote execution to require attention")
+	}
+	var attention *upgrade.NeedsAttentionError
+	if !errors.As(err, &attention) {
+		t.Fatalf("expected NeedsAttentionError, got %T: %v", err, err)
+	}
+	if mgr.Stage().Status != state.StatusAttention {
+		t.Fatalf("stage status=%s, want NeedsAttention", mgr.Stage().Status)
+	}
+	if wrapped.attempts != 1 {
+		t.Fatalf("kubeadm apply attempts=%d, want 1", wrapped.attempts)
+	}
+
+	_, err = h.run(plan, mgr.Stage())
+	if err == nil || !errors.As(err, &attention) {
+		t.Fatalf("resume should remain blocked for manual reconciliation, got %v", err)
+	}
+	if wrapped.attempts != 1 {
+		t.Fatalf("resume replayed kubeadm apply; attempts=%d", wrapped.attempts)
+	}
+	if got := countOps(h.hosts["cp-1"], executor.OpKubeadmApply); got != 1 {
+		t.Fatalf("uncertain apply should have executed exactly once (count=%d)", got)
+	}
+}
+
+func TestResumeBlocksMutationLeftRunningByPreviousProcess(t *testing.T) {
+	h := newHarness(t, nil)
+	obs := h.preflight()
+	plan := h.plan(obs)
+	st := h.newStage(plan, obs)
+	store := state.NewStore(h.rt.Config.Paths.StateDir)
+	if err := store.Save(st); err != nil {
+		t.Fatal(err)
+	}
+	mgr := state.NewManager(store, st)
+	if err := mgr.BeginStep("cp-1", state.StepKubeadmInstalled); err != nil {
+		t.Fatal(err)
+	}
+
+	orch := &upgrade.Orchestrator{
+		RT: h.rt, Client: h.env.Cluster(), Etcd: h.checker(), Execs: h.execs,
+		Log: h.log, Mgr: mgr, Plan: plan,
+	}
+	err := orch.Run(context.Background())
+	var attention *upgrade.NeedsAttentionError
+	if !errors.As(err, &attention) {
+		t.Fatalf("expected NeedsAttentionError, got %T: %v", err, err)
+	}
+	if mgr.Stage().Status != state.StatusAttention {
+		t.Fatalf("stage status=%s, want NeedsAttention", mgr.Stage().Status)
+	}
+	step := mgr.Stage().Node("cp-1").Steps[state.StepKubeadmInstalled]
+	if step.Status != state.StepFailed || !strings.Contains(step.Error, executor.RemoteExecutionUncertainPrefix) {
+		t.Fatalf("running mutation was not marked uncertain: %+v", step)
+	}
+	if got := countOps(h.hosts["cp-1"], executor.OpAptInstall); got != 0 {
+		t.Fatalf("kup replayed apt install after stale Running state; calls=%d", got)
+	}
+}
+

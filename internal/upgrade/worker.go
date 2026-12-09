@@ -2,6 +2,7 @@ package upgrade
 
 import (
 	"context"
+	"fmt"
 )
 
 // runWorkers upgrades workers strictly one at a time. Each worker must pass
@@ -17,8 +18,8 @@ func (o *Orchestrator) runWorkers(ctx context.Context) error {
 		if err := o.runNode(ctx, n, WorkerSteps()); err != nil {
 			return err
 		}
-		if err := o.verifyEtcdAndAPI(ctx, "after worker "+n.Name); err != nil {
-			return err
+		if err := o.waitForNodeRecovery(ctx, n.Name, "worker upgrade and Pod eviction", o.RT.Config.Cooldown.Worker); err != nil {
+			return fmt.Errorf("post-upgrade recovery after worker %s: %w", n.Name, err)
 		}
 	}
 	return nil

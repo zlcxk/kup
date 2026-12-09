@@ -47,6 +47,13 @@ func validateRuntime(rt *Runtime, env map[string]string) []error {
 		}
 	}
 
+	switch cfg.Cluster.KubeconfigEndpointPolicy {
+	case EndpointPolicyHARequired, EndpointPolicyAllowDirectControlPlane:
+	default:
+		add("KUBECONFIG_ENDPOINT_POLICY must be %q or %q (got %q)",
+			EndpointPolicyHARequired, EndpointPolicyAllowDirectControlPlane, cfg.Cluster.KubeconfigEndpointPolicy)
+	}
+
 	// --- inventory ----------------------------------------------------------
 	if inv == nil {
 		add("inventory is not loaded")
@@ -151,6 +158,22 @@ func validateRuntime(rt *Runtime, env map[string]string) []error {
 	}
 	if cfg.Drain.NodeReadyTimeout <= 0 {
 		add("NODE_READY_TIMEOUT must be positive")
+	}
+	if cfg.Cooldown.ControlPlane < 0 {
+		add("CONTROL_PLANE_COOLDOWN must be >= 0")
+	}
+	if cfg.Cooldown.Worker < 0 {
+		add("WORKER_COOLDOWN must be >= 0")
+	}
+	if cfg.Cooldown.RecoveryTimeout <= 0 {
+		add("NODE_RECOVERY_TIMEOUT must be positive")
+	}
+	if cfg.Cooldown.CheckInterval <= 0 {
+		add("NODE_RECOVERY_CHECK_INTERVAL must be positive")
+	}
+	if cfg.Cooldown.RecoveryTimeout < cfg.Cooldown.ControlPlane ||
+		cfg.Cooldown.RecoveryTimeout < cfg.Cooldown.Worker {
+		add("NODE_RECOVERY_TIMEOUT must be greater than or equal to both configured cooldown windows")
 	}
 	if cfg.Worker.Parallelism != 1 {
 		add("WORKER_PARALLELISM must be 1 in v1 (parallel worker upgrades are not implemented)")

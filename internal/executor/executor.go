@@ -107,3 +107,25 @@ func Display(path string, args ...string) string {
 	parts = append(parts, args...)
 	return strings.Join(parts, " ")
 }
+
+ 
+// RemoteExecutionUncertainError marks an SSH timeout or disconnect where the
+// client cannot prove whether the remote process finished or is still running.
+// Such an operation must be reconciled, not automatically replayed.
+type RemoteExecutionUncertainError struct {
+	Cause error
+}
+
+func (e *RemoteExecutionUncertainError) Error() string {
+	if e == nil || e.Cause == nil {
+		return "remote execution outcome uncertain: SSH connection ended before the remote command result was confirmed"
+	}
+	return "remote execution outcome uncertain: SSH connection ended before the remote command result was confirmed: " + e.Cause.Error()
+}
+
+func (e *RemoteExecutionUncertainError) Unwrap() error {
+	if e == nil { return nil }
+	return e.Cause
+}
+
+const RemoteExecutionUncertainPrefix = "remote execution outcome uncertain:"

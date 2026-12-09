@@ -23,6 +23,15 @@ func sampleState() *state.StageState {
 	nodes[1].Status = state.NodeFailed
 	nodes[1].LastError = "kubelet restart failed"
 
+	step := nodes[0].Steps[state.StepKubeadmInstalled]
+	step.Status = state.StepPending
+	reconciledAt := time.Now().UTC()
+	step.ReconciledAt = &reconciledAt
+	step.ReconciliationNote = "verified remote apt process exited and package state matches"
+	step.Evidence = "operator reconciled; resume will verify the postcondition"
+	nodes[1].Steps[state.StepKubeletRestarted].Status = state.StepFailed
+	nodes[1].Steps[state.StepKubeletRestarted].Error = "TLS handshake timeout after bounded retries"
+
 	st := state.NewStage("rtd-k8s", "1.33.13", "1.34.13", nodes, "test", "host", "ctx")
 	st.Status = state.StatusFailed
 	st.LastError = "kubelet restart failed"
@@ -53,6 +62,27 @@ func TestBuildAndRender(t *testing.T) {
 	}
 	if r.Backup == nil || !r.Backup.Verified {
 		t.Fatal("backup missing")
+	}
+	var reconciled, failed *StepReport
+	for i := range r.ControlPlane[0].Steps {
+		if r.ControlPlane[0].Steps[i].ID == string(state.StepKubeadmInstalled) {
+			reconciled = &r.ControlPlane[0].Steps[i]
+		}
+	}
+	for i := range r.Workers[0].Steps {
+		if r.Workers[0].Steps[i].ID == string(state.StepKubeletRestarted) {
+			failed = &r.Workers[0].Steps[i]
+		}
+	}
+	if reconciled == nil || reconciled.ReconciledAt == nil || reconciled.ReconciliationNote == "" {
+		t.Fatalf("step reconciliation metadata missing from report: %+v", r.ControlPlane[0].Steps)
+	}
+	if failed == nil || failed.Error == "" {
+		t.Fatalf("step error evidence missing from report: %+v", r.Workers[0].Steps)
+	}
+	if !strings.Contains(md, "verified remote apt process exited") ||
+		!strings.Contains(md, "TLS handshake timeout after bounded retries") {
+		t.Fatal("step evidence / reconciliation note missing from Markdown timeline")
 	}
 }
 

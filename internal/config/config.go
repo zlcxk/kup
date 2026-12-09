@@ -41,15 +41,36 @@ const (
 	SnapshotHostEtcdctl SnapshotMethod = "host-etcdctl"
 )
 
+// KubeconfigEndpointPolicy controls whether a multi-control-plane cluster may
+// use a direct API endpoint on one control-plane node.
+type KubeconfigEndpointPolicy string
+
+const (
+	// EndpointPolicyHARequired is the safe default: multi-control-plane
+	// clusters must use a stable API load balancer or VIP.
+	EndpointPolicyHARequired KubeconfigEndpointPolicy = "ha-required"
+	// EndpointPolicyAllowDirectControlPlane explicitly permits a single API
+	// endpoint on a control-plane node, with a visible non-HA warning.
+	EndpointPolicyAllowDirectControlPlane KubeconfigEndpointPolicy = "allow-direct-control-plane"
+)
+
 type Config struct {
-	Cluster ClusterConfig
-	SSH     SSHConfig
-	Repo    RepoConfig
-	Etcd    EtcdConfig
-	Drain   DrainConfig
-	Worker  WorkerConfig
-	Exec    ExecConfig
-	Paths   PathsConfig
+	Cluster  ClusterConfig
+	SSH      SSHConfig
+	Repo     RepoConfig
+	Etcd     EtcdConfig
+	Drain    DrainConfig
+	Worker   WorkerConfig
+	Cooldown CooldownConfig
+	Exec     ExecConfig
+	Paths    PathsConfig
+}
+
+type CooldownConfig struct {
+	ControlPlane    time.Duration
+	Worker          time.Duration
+	RecoveryTimeout time.Duration
+	CheckInterval   time.Duration
 }
 
 type ClusterConfig struct {
@@ -58,6 +79,7 @@ type ClusterConfig struct {
 	UpgradeVersions version.Chain
 	Kubeconfig      string
 	KubeContext     string
+	KubeconfigEndpointPolicy KubeconfigEndpointPolicy
 }
 
 type SSHConfig struct {

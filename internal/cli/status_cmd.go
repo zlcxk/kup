@@ -68,6 +68,12 @@ func (a *App) statusCmd() *cobra.Command {
 					if s.Error != "" {
 						line += "  error: " + s.Error
 					}
+					if s.ReconciledAt != nil {
+						line += "  reconciled_at: " + s.ReconciledAt.Format("2006-01-02T15:04:05Z07:00")
+						if s.ReconciliationNote != "" {
+							line += "  reconciliation: " + s.ReconciliationNote
+						}
+					}
 					fmt.Println(line)
 				}
 			}

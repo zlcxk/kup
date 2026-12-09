@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 
 	"k8s-upgrade/internal/executor"
@@ -26,10 +27,48 @@ func (e *Executor) Run(ctx context.Context, cmd executor.Command) (*executor.Res
 	if msg, ok := e.Host.FailOps[cmd.Op]; ok {
 		return result(cmd, "", 1, msg), nil
 	}
+	if cmd.Op == executor.OpSystemctl {
+		action := cmd.Meta["action"]
+		if action == "" && len(cmd.Args) > 0 {
+			action = cmd.Args[0]
+		}
+		if msg, ok := e.Host.FailActions[action]; ok {
+			return result(cmd, "", 1, msg), nil
+		}
+	}
 
 	switch cmd.Op {
 	case executor.OpProbe:
+		if cmd.Meta["purpose"] == "snapshot-space" {
+			requiredKB, _ := strconv.ParseInt(cmd.Meta["required_kb"], 10, 64)
+			availableKB := e.Host.DiskAvail / 1024
+			if requiredKB <= 0 || availableKB < requiredKB {
+				return result(cmd, "", 1, fmt.Sprintf("insufficient /var/tmp space: available %dKB, required %dKB", availableKB, requiredKB)), nil
+			}
+			return result(cmd, "snapshot space available", 0, ""), nil
+		}
 		return result(cmd, e.Host.probeOutput(), 0, ""), nil
+
+	case executor.OpEtcdctl:
+		switch cmd.Meta["purpose"] {
+		case "snapshot-tool-probe":
+			out := fmt.Sprintf("etcdctl version: %s\nAPI version: 3.5\n", e.Host.EtcdctlVersion)
+			if e.Host.EtcdutlAvailable {
+				out += "etcdutl version: 3.5.16\nAPI version: 3.5\n"
+			}
+			return result(cmd, out, 0, ""), nil
+		case "snapshot-endpoint-health":
+			return result(cmd, "https://127.0.0.1:2379 is healthy", 0, ""), nil
+		case "snapshot-save":
+			if e.Host.FailEtcdSnapshot {
+				return result(cmd, "", 1, "injected etcdctl snapshot failure"), nil
+			}
+			e.Host.Files[cmd.Meta["path"]] = string(e.Host.snapshotBytes())
+			return result(cmd, "Snapshot saved", 0, ""), nil
+		case "snapshot-status":
+			return result(cmd, `{"hash":12345,"revision":42,"totalKey":10,"totalSize":2048}`, 0, ""), nil
+		}
+		return result(cmd, "", 0, ""), nil
 
 	case executor.OpDpkgQuery:
 		pkg := cmd.Meta["package"]
@@ -75,10 +114,37 @@ func (e *Executor) Run(ctx context.Context, cmd executor.Command) (*executor.Res
 		return result(cmd, policyOutput(e.Host, target, pkgs), 0, ""), nil
 
 	case executor.OpAptSimulate:
-		return result(cmd, "Inst kubeadm [1.34.13-1.1] (Simulation)", 0, ""), nil
+		specs := strings.Split(cmd.Meta["packages"], ",")
+		allowHeld := containsArg(cmd.Args, "--allow-change-held-packages")
+		var out strings.Builder
+		for _, spec := range specs {
+			name, version, _ := strings.Cut(spec, "=")
+			if e.Host.Holds[name] && !allowHeld {
+				return result(cmd, "", 100, "E: Held packages were changed and -y was used without --allow-change-held-packages."), nil
+			}
+			fmt.Fprintf(&out, "Inst %s [%s] (%s Simulation)\n", name, e.Host.Installed[name], version)
+		}
+		for _, change := range e.Host.SimulatedChanges {
+			fields := strings.Fields(change)
+			if len(fields) >= 2 {
+				pkg := fields[1]
+				if e.Host.Holds[pkg] && !allowHeld {
+					return result(cmd, "", 100, "E: Held packages were changed and -y was used without --allow-change-held-packages."), nil
+				}
+			}
+			out.WriteString(change)
+			out.WriteByte('\n')
+		}
+		return result(cmd, out.String(), 0, ""), nil
 
 	case executor.OpAptInstall:
 		specs := strings.Split(cmd.Meta["packages"], ",")
+		for _, spec := range specs {
+			name, _, _ := strings.Cut(spec, "=")
+			if e.Host.Holds[name] {
+				return result(cmd, "", 100, "E: held package "+name+" cannot be changed"), nil
+			}
+		}
 		for _, spec := range specs {
 			name, ver, ok := strings.Cut(spec, "=")
 			if !ok {
@@ -88,6 +154,12 @@ func (e *Executor) Run(ctx context.Context, cmd executor.Command) (*executor.Res
 		}
 		for _, spec := range specs {
 			name, _, _ := strings.Cut(spec, "=")
+			// Installing a new kubelet package must not imply that the running
+			// kubelet has restarted. The systemctl restart mutation below is
+			// what advances the simulated running version.
+			if name == "kubelet" {
+				continue
+			}
 			e.Host.setUpstreamVersion(name)
 		}
 		return result(cmd, "Setting up packages...", 0, ""), nil
@@ -153,10 +225,15 @@ func (e *Executor) Run(ctx context.Context, cmd executor.Command) (*executor.Res
 		path := cmd.Meta["path"]
 		content := []byte(e.Host.Files[path])
 		if content == nil || len(content) == 0 {
-			content = e.Host.snapshotBytes()
-			e.Host.Files[path] = string(content)
+			return result(cmd, "", 1, "snapshot file does not exist"), nil
 		}
 		return result(cmd, fmt.Sprintf("%s  %s\n%d\n", sumFor(content), path, len(content)), 0, ""), nil
+
+	case executor.OpGeneric:
+		if cmd.Path == "/bin/rm" && len(cmd.Args) >= 3 {
+			delete(e.Host.Files, cmd.Args[len(cmd.Args)-1])
+		}
+		return result(cmd, "", 0, ""), nil
 
 	default:
 		return result(cmd, "", 0, ""), nil
@@ -169,12 +246,21 @@ func (e *Executor) FetchFile(ctx context.Context, remotePath, localPath string) 
 	}
 	content, ok := e.Host.Files[remotePath]
 	if !ok {
-		content = string(e.Host.snapshotBytes())
+		return fmt.Errorf("fake: remote snapshot %s does not exist", remotePath)
 	}
 	if err := os.MkdirAll(filepath.Dir(localPath), 0o750); err != nil {
 		return err
 	}
 	return os.WriteFile(localPath, []byte(content), 0o600)
+}
+
+func containsArg(args []string, want string) bool {
+	for _, arg := range args {
+		if arg == want {
+			return true
+		}
+	}
+	return false
 }
 
 func result(cmd executor.Command, stdout string, code int, stderr string) *executor.Result {

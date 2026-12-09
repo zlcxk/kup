@@ -74,6 +74,7 @@ func (a *App) rootCmd() *cobra.Command {
 		a.planCmd(),
 		a.runCmd(),
 		a.resumeCmd(),
+		a.reconcileCmd(),
 		a.statusCmd(),
 		a.historyCmd(),
 		a.reportCmd(),

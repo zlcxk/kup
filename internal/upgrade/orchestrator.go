@@ -40,6 +40,10 @@ type Orchestrator struct {
 	Plan   *Plan
 	// NodeLog returns a logger that mirrors output into a per-node file.
 	NodeLog func(string) *slog.Logger
+
+	// Now and Wait are injectable to make recovery-window tests deterministic.
+	Now  func() time.Time
+	Wait func(context.Context, time.Duration) error
 }
 
 func (o *Orchestrator) Run(ctx context.Context) error {
@@ -65,7 +69,7 @@ func (o *Orchestrator) Run(ctx context.Context) error {
 		_ = o.Mgr.SetStageError(state.StatusInterrupted, err.Error())
 		o.Log.Error("stage interrupted", "error", err)
 		return err
-	case errors.As(err, new(*NeedsAttentionError)):
+	case errors.As(err, new(*NeedsAttentionError)), errors.As(err, new(*etcd.UncertainSnapshotError)):
 		_ = o.Mgr.SetStageError(state.StatusAttention, err.Error())
 		o.Log.Error("stage needs attention", "error", err)
 		return err
@@ -92,7 +96,7 @@ func (o *Orchestrator) execute(ctx context.Context) error {
 			return err
 		}
 	}
-	if err := o.verifyEtcdAndAPI(ctx, "after repository configuration"); err != nil {
+	if err := o.verifyEtcdAndAPI(ctx, "", "after repository configuration"); err != nil {
 		return err
 	}
 
@@ -201,11 +205,7 @@ func (o *Orchestrator) runNode(ctx context.Context, node config.Node, steps []St
 		o.Log.Info("node already completed; skipping", "node", node.Name)
 		return nil
 	}
-	log := o.Log
-	if o.NodeLog != nil {
-		log = o.NodeLog(node.Name)
-	}
-	log = log.With("node", node.Name, "role", string(node.Role))
+	log := nodeExecutionLogger(o.Log, node, o.NodeLog)
 	nctx := &NodeContext{
 		Ctx:      ctx,
 		Node:     node,
@@ -236,7 +236,29 @@ func (o *Orchestrator) runNode(ctx context.Context, node config.Node, steps []St
 			}
 			continue
 		}
+
+		// If kup itself exited while a mutating step was Running, the remote
+		// process may still be active. Do not infer completion from a matching
+		// postcondition or replay the mutation until an operator reconciles it.
+		if prev := nctx.State.Steps[step.ID]; step.Mutation && prev != nil && prev.Status == state.StepRunning {
+			msg := executor.RemoteExecutionUncertainPrefix + fmt.Sprintf(" previous kup process exited while mutating step %s on %s was still marked Running; inspect the remote process and actual node state, then use the reconcile command with explicit acknowledgement", step.ID, node.Name)
+			_ = o.Mgr.FailStep(node.Name, step.ID, msg)
+			return &NeedsAttentionError{Message: msg}
+		}
+
 		verdict, evidence := step.Verify(nctx)
+
+		// An SSH timeout/disconnect cannot prove that the remote process ended.
+		// A matching postcondition is insufficient: apt/dpkg or kubeadm may
+		// still be running after the observed package/image state changed.
+		// Always stop for explicit operator reconciliation before advancing.
+		if prev := nctx.State.Steps[step.ID]; prev != nil &&
+			(prev.Status == state.StepFailed || prev.Status == state.StepInterrupted) &&
+			strings.Contains(strings.ToLower(prev.Error), strings.ToLower(executor.RemoteExecutionUncertainPrefix)) {
+			msg := fmt.Sprintf("%s on %s previously ended with an uncertain remote outcome; current verification is %s (%s). Confirm the remote process has exited and reconcile this step in the saved state before resuming", step.ID, node.Name, verdict, evidence)
+			return &NeedsAttentionError{Message: msg}
+		}
+
 		switch verdict {
 		case state.Satisfied:
 			log.Info("step already satisfied", "step", step.ID, "evidence", evidence)
@@ -266,6 +288,12 @@ func (o *Orchestrator) runNode(ctx context.Context, node config.Node, steps []St
 		log.Info("step starting", "step", step.ID, "evidence", evidence)
 		err := step.Execute(nctx)
 		if err != nil {
+			var uncertain *executor.RemoteExecutionUncertainError
+			if errors.As(err, &uncertain) {
+				msg := err.Error()
+				_ = o.Mgr.FailStep(node.Name, step.ID, msg)
+				return &NeedsAttentionError{Message: fmt.Sprintf("%s on %s: %s; inspect the remote process and node state before resuming", step.ID, node.Name, msg)}
+			}
 			if ctx.Err() != nil {
 				_ = o.Mgr.InterruptStep(node.Name, step.ID, err.Error())
 				return ctx.Err()
@@ -290,6 +318,17 @@ func (o *Orchestrator) runNode(ctx context.Context, node config.Node, steps []St
 	return nil
 }
 
+func nodeExecutionLogger(base *slog.Logger, node config.Node, nodeLog func(string) *slog.Logger) *slog.Logger {
+	if base == nil {
+		base = slog.Default()
+	}
+	if nodeLog != nil {
+		// Logger.Node already binds node=<name>; add only the role here.
+		return nodeLog(node.Name).With("role", string(node.Role))
+	}
+	return base.With("node", node.Name, "role", string(node.Role))
+}
+
 func (o *Orchestrator) repoFor(ex executor.Executor, node config.Node) *repository.Manager {
 	return repository.New(ex, node.Name, repository.Options{
 		RepoBase:           o.RT.Config.Repo.BaseURL,
@@ -304,17 +343,33 @@ func (o *Orchestrator) repoFor(ex executor.Executor, node config.Node) *reposito
 // --- gates and verification -------------------------------------------------
 
 func (o *Orchestrator) gateForNode(ctx context.Context, node string) error {
-	if o.Etcd != nil && o.RT.Config.Etcd.HealthcheckRequired {
+	if o.RT.Config.Etcd.HealthcheckRequired {
+		if o.Etcd == nil {
+			return fmt.Errorf("etcd health is required but no etcd checker is configured")
+		}
 		h, err := o.Etcd.Health(ctx)
 		if err != nil {
 			return fmt.Errorf("etcd health: %w", err)
 		}
+		if h == nil {
+			return fmt.Errorf("etcd health checker returned no observation")
+		}
 		if err := h.Ready(); err != nil {
 			return err
 		}
-		if o.RT.Config.Etcd.Type == config.EtcdStacked {
-			if m, found := h.HealthyOnNode(node); found && !m.Healthy {
-				return fmt.Errorf("etcd member on %s is unhealthy: %s", node, m.Error)
+		if o.RT.Config.Etcd.Type == config.EtcdStacked && node != "" {
+			n, ok := o.RT.NodeByName(node)
+			if !ok {
+				return fmt.Errorf("node %s is not present in the upgrade inventory; cannot determine whether it has a stacked etcd member", node)
+			}
+			if n.IsControlPlane() {
+				m, found := h.MemberOnNode(node)
+				if !found {
+					return fmt.Errorf("etcd member for control-plane node %s was not found; refusing to continue", node)
+				}
+				if !m.Healthy {
+					return fmt.Errorf("etcd member on %s is unhealthy: %s", node, m.Error)
+				}
 			}
 		}
 	}
@@ -322,8 +377,14 @@ func (o *Orchestrator) gateForNode(ctx context.Context, node string) error {
 	if err != nil {
 		return fmt.Errorf("API server readyz: %w", err)
 	}
+	if len(checks) == 0 {
+		return fmt.Errorf("API server readyz returned no checks")
+	}
 	var bad []string
 	for _, c := range checks {
+		if strings.TrimSpace(c.Name) == "" {
+			return fmt.Errorf("API server readyz returned a check with no name")
+		}
 		if !c.OK {
 			bad = append(bad, c.Name)
 		}
@@ -334,23 +395,146 @@ func (o *Orchestrator) gateForNode(ctx context.Context, node string) error {
 	return nil
 }
 
-func (o *Orchestrator) verifyEtcdAndAPI(ctx context.Context, when string) error {
-	if err := o.gateForNode(ctx, ""); err != nil {
+func (o *Orchestrator) verifyEtcdAndAPI(ctx context.Context, node, when string) error {
+	if err := o.gateForNode(ctx, node); err != nil {
 		return fmt.Errorf("cluster verification %s: %w", when, err)
 	}
 	return nil
 }
 
 func (o *Orchestrator) assertAPIServers(ctx context.Context) error {
+	nodes, err := o.Client.Nodes(ctx)
+	if err != nil {
+		return fmt.Errorf("list nodes while verifying API servers: %w", err)
+	}
+	observed := 0
+	for _, n := range nodes {
+		if n.IsControlPlane { observed++ }
+	}
+	expected := len(o.RT.ControlPlanes())
+	if expected == 0 || observed != expected {
+		return fmt.Errorf("API server verification incomplete: observed %d control-plane nodes, inventory expects %d", observed, expected)
+	}
 	engine := health.New(o.Client, o.RT.Config, o.Plan.Target, o.Log)
 	results := engine.ControlPlaneVersionChecks(ctx)
 	o.recordChecks(results)
 	for _, r := range results {
-		if r.Status == health.FAIL {
-			return fmt.Errorf("API server version check failed: %s: %s", r.Title, r.Detail)
+		if r.Blocking() {
+			return fmt.Errorf("API server version check failed or could not be verified: %s: %s", r.Title, r.Detail)
 		}
 	}
 	return nil
+}
+
+func (o *Orchestrator) now() time.Time {
+	if o.Now != nil {
+		return o.Now()
+	}
+	return time.Now()
+}
+
+func (o *Orchestrator) sleep(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return nil
+	}
+	if o.Wait != nil {
+		return o.Wait(ctx, d)
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
+// waitForNodeRecovery waits for a continuous healthy window before the next
+// node is touched. Any blocking regression resets the window. It stops rather
+// than proceeding when recovery cannot be observed within the configured limit.
+func (o *Orchestrator) waitForNodeRecovery(ctx context.Context, node, phase string, cooldown time.Duration) error {
+	cfg := o.RT.Config.Cooldown
+	if cooldown < 0 || cfg.RecoveryTimeout <= 0 || cfg.CheckInterval <= 0 {
+		return fmt.Errorf("invalid node recovery policy: cooldown=%s timeout=%s check_interval=%s",
+			cooldown, cfg.RecoveryTimeout, cfg.CheckInterval)
+	}
+	if cooldown > cfg.RecoveryTimeout {
+		return fmt.Errorf("node cooldown %s exceeds recovery timeout %s", cooldown, cfg.RecoveryTimeout)
+	}
+
+	log := o.Log
+	if log == nil {
+		log = slog.Default()
+	}
+	started := o.now()
+	deadline := started.Add(cfg.RecoveryTimeout)
+	var healthySince time.Time
+	lastFailure := "no successful recovery observation"
+
+	log.Info("post-upgrade recovery window started", "node", node, "phase", phase,
+		"cooldown", cooldown, "recovery_timeout", cfg.RecoveryTimeout, "check_interval", cfg.CheckInterval)
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+
+		var failures []string
+		if err := o.verifyEtcdAndAPI(ctx, node, "during recovery after "+phase); err != nil {
+			failures = append(failures, "etcd/API gate: "+err.Error())
+		}
+		engine := health.New(o.Client, o.RT.Config, o.Plan.Target, log)
+		checks := engine.NodeRecoveryChecks(ctx)
+		if o.Mgr != nil {
+			o.recordChecks(checks)
+		}
+		for _, result := range health.BlockingFailures(checks) {
+			failures = append(failures, result.Title+": "+result.Detail)
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+
+		now := o.now()
+		if len(failures) == 0 {
+			if healthySince.IsZero() {
+				healthySince = now
+				log.Info("post-upgrade health recovered; starting stable cooldown",
+					"node", node, "phase", phase, "cooldown", cooldown)
+			}
+			stableFor := now.Sub(healthySince)
+			if stableFor >= cooldown {
+				log.Info("post-upgrade stable cooldown completed", "node", node, "phase", phase,
+					"stable_for", stableFor, "elapsed", now.Sub(started))
+				return nil
+			}
+			lastFailure = ""
+		} else {
+			healthySince = time.Time{}
+			lastFailure = strings.Join(failures, " | ")
+			log.Warn("post-upgrade health is not yet stable; recovery window will restart",
+				"node", node, "phase", phase, "failures", lastFailure)
+		}
+
+		if !now.Before(deadline) {
+			return fmt.Errorf("node %s did not recover within %s after %s: %s",
+				node, cfg.RecoveryTimeout, phase, lastFailure)
+		}
+
+		delay := cfg.CheckInterval
+		if !healthySince.IsZero() {
+			remainingStable := cooldown - now.Sub(healthySince)
+			if remainingStable > 0 && remainingStable < delay {
+				delay = remainingStable
+			}
+		}
+		if remaining := deadline.Sub(now); remaining < delay {
+			delay = remaining
+		}
+		if err := o.sleep(ctx, delay); err != nil {
+			return err
+		}
+	}
 }
 
 func (o *Orchestrator) finalVerify(ctx context.Context, target version.Version) error {

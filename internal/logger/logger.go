@@ -10,14 +10,18 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
+	"time"
+	"unicode"
 )
 
 type Logger struct {
 	mu       sync.Mutex
 	dir      string
 	console  io.Writer
+	consoleMu *sync.Mutex
 	level    slog.Level
 	runFile  *os.File
 	nodeFile map[string]*os.File
@@ -40,12 +44,13 @@ func New(dir string, console io.Writer, level slog.Level) (*Logger, error) {
 	l := &Logger{
 		dir:      dir,
 		console:  console,
+		consoleMu: &sync.Mutex{},
 		level:    level,
 		runFile:  runFile,
 		nodeFile: map[string]*os.File{},
 	}
 	l.global = slog.New(newTee(
-		newRedacting(slog.NewTextHandler(console, &slog.HandlerOptions{Level: level})),
+		newRedacting(newConsoleHandler(console, level, l.consoleMu)),
 		newRedacting(slog.NewJSONHandler(runFile, &slog.HandlerOptions{Level: slog.LevelDebug})),
 	))
 	return l, nil
@@ -70,7 +75,7 @@ func (l *Logger) Node(name string) *slog.Logger {
 		l.nodeFile[name] = f
 	}
 	return slog.New(newTee(
-		newRedacting(slog.NewTextHandler(l.console, &slog.HandlerOptions{Level: l.level})),
+		newRedacting(newConsoleHandler(l.console, l.level, l.consoleMu)),
 		newRedacting(slog.NewJSONHandler(f, &slog.HandlerOptions{Level: slog.LevelDebug})),
 	)).With("node", name)
 }
@@ -100,6 +105,291 @@ func sanitizeName(name string) string {
 }
 
 // --- handler plumbing -------------------------------------------------------
+
+// consoleHandler renders compact, human-readable events to the terminal.
+// Full structured records remain available in run.log and per-node JSON logs.
+type consoleHandler struct {
+	w       io.Writer
+	level   slog.Level
+	mu      *sync.Mutex
+	attrs   []slog.Attr
+	groups  []string
+}
+
+func newConsoleHandler(w io.Writer, level slog.Level, mu *sync.Mutex) slog.Handler {
+	if mu == nil {
+		mu = &sync.Mutex{}
+	}
+	return consoleHandler{w: w, level: level, mu: mu}
+}
+
+func (h consoleHandler) Enabled(_ context.Context, level slog.Level) bool {
+	return level >= h.level
+}
+
+func (h consoleHandler) Handle(_ context.Context, record slog.Record) error {
+	attrs := make([]slog.Attr, 0, len(h.attrs)+record.NumAttrs())
+	for _, attr := range h.attrs {
+		attrs = append(attrs, attr)
+	}
+	record.Attrs(func(attr slog.Attr) bool {
+		attrs = append(attrs, attr)
+		return true
+	})
+
+	var fields []consoleField
+	for _, attr := range attrs {
+		fields = append(fields, flattenConsoleAttr(attr, h.groups)...)
+	}
+
+	node := ""
+	for _, field := range fields {
+		if field.key == "node" {
+			node = field.value
+			break
+		}
+	}
+
+	var line strings.Builder
+	if !record.Time.IsZero() {
+		line.WriteString(record.Time.Format("15:04:05"))
+		line.WriteByte(' ')
+	}
+	fmt.Fprintf(&line, "%-5s %s", consoleLevel(record.Level), sanitizeConsoleText(record.Message))
+
+	var output string
+	var failures string
+	var remaining []consoleField
+	for _, field := range fields {
+		switch field.key {
+		case "output":
+			output = field.value
+		case "failures":
+			failures = field.value
+		default:
+			remaining = append(remaining, field)
+		}
+	}
+	for _, field := range remaining {
+		value := sanitizeConsoleText(field.value)
+		if field.key == "error" {
+			value = compactConsoleError(value, node)
+		}
+		fmt.Fprintf(&line, " %s=%s", field.key, quoteConsoleValue(value))
+	}
+	if output != "" && record.Message != "kubeadm upgrade plan" {
+		fmt.Fprintf(&line, " output=%s", quoteConsoleValue(fmt.Sprintf("%d lines captured; see %s", countLines(output), nodeLogName(node))))
+	}
+	line.WriteByte('\n')
+
+	var block strings.Builder
+	block.WriteString(line.String())
+
+	// The kubeadm plan is short and useful to operators, so render it as a
+	// normal indented block instead of a single escaped slog attribute.
+	if output != "" && record.Message == "kubeadm upgrade plan" {
+		block.WriteString("    ┌─ kubeadm upgrade plan output\n")
+		lines := strings.Split(strings.TrimRight(output, "\r\n"), "\n")
+		const maxPlanLines = 100
+		if len(lines) > maxPlanLines {
+			lines = lines[:maxPlanLines]
+		}
+		for _, outputLine := range lines {
+			block.WriteString("    │ ")
+			block.WriteString(sanitizeConsoleText(outputLine))
+			block.WriteByte('\n')
+		}
+		if countLines(output) > len(lines) {
+			fmt.Fprintf(&block, "    │ ... %d more lines; full output: %s\n", countLines(output)-len(lines), nodeLogName(node))
+		}
+		block.WriteString("    └─\n")
+	}
+
+	// Health failures are emitted as separate, readable bullets. The original
+	// compact field is retained unchanged in the structured log file.
+	if failures != "" {
+		for _, failure := range strings.Split(failures, " | ") {
+			failure = strings.TrimSpace(sanitizeConsoleText(failure))
+			if failure == "" {
+				continue
+			}
+			block.WriteString("    - ")
+			block.WriteString(failure)
+			block.WriteByte('\n')
+		}
+	}
+
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	_, err := io.WriteString(h.w, block.String())
+	return err
+}
+
+func (h consoleHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
+	next := h
+	next.attrs = append(append([]slog.Attr(nil), h.attrs...), attrs...)
+	return next
+}
+
+func (h consoleHandler) WithGroup(name string) slog.Handler {
+	if name == "" {
+		return h
+	}
+	next := h
+	next.groups = append(append([]string(nil), h.groups...), name)
+	return next
+}
+
+type consoleField struct {
+	key   string
+	value string
+}
+
+func flattenConsoleAttr(attr slog.Attr, groups []string) []consoleField {
+	attr.Value = attr.Value.Resolve()
+	key := strings.TrimSpace(strings.Join(append(append([]string(nil), groups...), attr.Key), "."))
+	if attr.Value.Kind() == slog.KindGroup {
+		var fields []consoleField
+		nextGroups := append([]string(nil), groups...)
+		if attr.Key != "" {
+			nextGroups = append(nextGroups, attr.Key)
+		}
+		for _, child := range attr.Value.Group() {
+			fields = append(fields, flattenConsoleAttr(child, nextGroups)...)
+		}
+		return fields
+	}
+	if key == "" {
+		return nil
+	}
+	return []consoleField{{key: key, value: consoleValue(attr.Value)}}
+}
+
+func consoleValue(value slog.Value) string {
+	switch value.Kind() {
+	case slog.KindString:
+		return value.String()
+	case slog.KindBool:
+		return strconv.FormatBool(value.Bool())
+	case slog.KindInt64:
+		return strconv.FormatInt(value.Int64(), 10)
+	case slog.KindUint64:
+		return strconv.FormatUint(value.Uint64(), 10)
+	case slog.KindFloat64:
+		return strconv.FormatFloat(value.Float64(), 'g', -1, 64)
+	case slog.KindDuration:
+		return value.Duration().Round(time.Millisecond).String()
+	case slog.KindTime:
+		return value.Time().Format(time.RFC3339)
+	case slog.KindAny:
+		return fmt.Sprint(value.Any())
+	default:
+		return value.String()
+	}
+}
+
+func consoleLevel(level slog.Level) string {
+	switch {
+	case level >= slog.LevelError:
+		return "ERROR"
+	case level >= slog.LevelWarn:
+		return "WARN"
+	case level >= slog.LevelInfo:
+		return "INFO"
+	default:
+		return "DEBUG"
+	}
+}
+
+func quoteConsoleValue(value string) string {
+	if value == "" {
+		return "\"\""
+	}
+	if strings.ContainsAny(value, " \t\r\n\"") {
+		return strconv.Quote(value)
+	}
+	return value
+}
+
+func sanitizeConsoleText(value string) string {
+	var out strings.Builder
+	for _, r := range value {
+		if r == '\n' || r == '\r' || r == '\t' || !unicode.IsControl(r) {
+			out.WriteRune(r)
+		}
+	}
+	return out.String()
+}
+
+func countLines(value string) int {
+	if value == "" {
+		return 0
+	}
+	return strings.Count(strings.TrimRight(value, "\n"), "\n") + 1
+}
+
+func compactConsoleError(value, node string) string {
+	const maxErrorRunes = 280
+	details := detailsLogName(node)
+
+	// kube-apiserver wraps failed verbose ReadyZ output in an InternalError.
+	// Extract the failed health-check names instead of printing the entire
+	// escaped list of successful checks on the console.
+	if strings.Contains(value, "readyz check failed") {
+		var failed []string
+		seen := make(map[string]struct{})
+		for _, part := range strings.Split(value, `\n`) {
+			start := strings.Index(part, "[-]")
+			if start < 0 {
+				continue
+			}
+			line := part[start+3:]
+			end := strings.Index(line, " failed")
+			if end < 0 {
+				continue
+			}
+			name := strings.TrimSpace(line[:end])
+			if name == "" {
+				continue
+			}
+			if _, ok := seen[name]; ok {
+				continue
+			}
+			seen[name] = struct{}{}
+			failed = append(failed, name)
+		}
+		if len(failed) > 0 {
+			const maxFailedChecks = 4
+			shown := failed
+			if len(shown) > maxFailedChecks {
+				shown = shown[:maxFailedChecks]
+			}
+			summary := "API server ReadyZ failed: " + strings.Join(shown, ", ")
+			if len(failed) > len(shown) {
+				summary += fmt.Sprintf(" (+%d more)", len(failed)-len(shown))
+			}
+			return summary + "; details in " + details
+		}
+	}
+
+	runes := []rune(value)
+	if len(runes) <= maxErrorRunes {
+		return value
+	}
+	return string(runes[:maxErrorRunes]) + fmt.Sprintf("... (truncated; details in %s)", details)
+}
+
+func detailsLogName(node string) string {
+	if strings.TrimSpace(node) == "" {
+		return "run.log"
+	}
+	return nodeLogName(node)
+}
+
+func nodeLogName(node string) string {
+	node = sanitizeName(node)
+	return node + ".log"
+}
 
 type teeHandler struct {
 	handlers []slog.Handler

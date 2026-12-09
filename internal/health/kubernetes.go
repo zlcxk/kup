@@ -22,6 +22,11 @@ func (e *Engine) ClusterChecks(ctx context.Context) []Result {
 			ID: "k8s/readyz", Title: "API server readyz", Status: FAIL, Severity: SeverityBlocking,
 			Detail: err.Error(),
 		})
+	} else if len(checks) == 0 {
+		out = append(out, Result{
+			ID: "k8s/readyz", Title: "API server readyz", Status: NOT_CHECKED, Severity: SeverityBlocking,
+			Detail: "readyz returned no check results",
+		})
 	} else {
 		var bad []string
 		evidence := make([]string, 0, len(checks))
@@ -171,7 +176,7 @@ func (e *Engine) ControlPlaneVersionChecks(ctx context.Context) []Result {
 		}
 	}
 	if len(out) == 0 {
-		out = append(out, Result{ID: "version/apiserver", Title: "API server versions", Status: NOT_CHECKED, Detail: "no control plane nodes found"})
+		out = append(out, Result{ID: "version/apiserver", Title: "API server versions", Status: NOT_CHECKED, Severity: SeverityBlocking, Detail: "no control plane nodes found"})
 	}
 	return out
 }

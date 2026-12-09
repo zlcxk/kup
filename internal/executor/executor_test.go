@@ -2,6 +2,7 @@ package executor
 
 import (
 	"context"
+	"errors"
 	"os"
 	"strings"
 	"testing"
@@ -126,5 +127,43 @@ func TestHelperProcess(t *testing.T) {
 	case "sleep":
 		time.Sleep(5 * time.Second)
 		os.Exit(0)
+	}
+}
+
+func TestRemoteExecutionUncertainError(t *testing.T) {
+	cause := errors.New("ssh disconnected")
+	err := &RemoteExecutionUncertainError{Cause: cause}
+	if !strings.HasPrefix(err.Error(), RemoteExecutionUncertainPrefix) {
+		t.Fatalf("unexpected error prefix: %v", err)
+	}
+	if !errors.Is(err, cause) {
+		t.Fatalf("underlying cause was not preserved: %v", err)
+	}
+}
+
+
+func TestClassifySSHHostKeyErrors(t *testing.T) {
+	cfg := SSHConfig{Port: 22, KnownHostsFile: "/root/.ssh/known_hosts"}
+	unknown := "No ED25519 host key is known for 172.30.171.1 and you have requested strict checking.\nHost key verification failed."
+	err := classifyHostKeyError("172.30.171.1", cfg, unknown)
+	var hostErr *SSHHostKeyError
+	if !errors.As(err, &hostErr) {
+		t.Fatalf("expected SSHHostKeyError, got %T: %v", err, err)
+	}
+	if hostErr.Changed {
+		t.Fatal("unknown host key must not be classified as changed")
+	}
+	if !strings.Contains(err.Error(), "/root/.ssh/known_hosts") {
+		t.Fatalf("error should identify the exact known_hosts file: %v", err)
+	}
+
+	changed := "@ WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!\nHost key verification failed."
+	err = classifyHostKeyError("172.30.171.1", cfg, changed)
+	if !errors.As(err, &hostErr) || !hostErr.Changed {
+		t.Fatalf("changed host key must be classified as a mismatch, got %T: %v", err, err)
+	}
+
+	if err := classifyHostKeyError("172.30.171.1", cfg, "Permission denied (publickey)."); err != nil {
+		t.Fatalf("non-host-key SSH error must not be classified as a host-key error: %v", err)
 	}
 }

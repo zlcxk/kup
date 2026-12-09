@@ -1,8 +1,8 @@
 .env
-state/
-logs/
-backups/
-bin/
+/state/
+/logs/
+/backups/
+/bin/
 *.key
 *.crt
 *.pem

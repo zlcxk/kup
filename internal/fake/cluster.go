@@ -12,11 +12,6 @@ import (
 	"k8s-upgrade/internal/executor"
 )
 
-type snapPod struct {
-	node string
-	path string
-}
-
 // Env is the shared simulated cluster.
 type Env struct {
 	Hosts         map[string]*Host
@@ -25,16 +20,15 @@ type Env struct {
 	Endpoint      string
 	Cilium        bool
 	CiliumVersion string
+	Calico        bool
 	CoreDNS       bool
 	Gateway       bool
 	KubeProxy     bool
 	FailDrain     bool
 	FailReadyZ    bool
-	FailSnapshot  bool
 	FailDNS       bool
 	PodsByNS      map[string][]cluster.Pod
 
-	snapshotPods map[string]snapPod
 	dnsPods      map[string]bool
 }
 
@@ -48,7 +42,6 @@ func NewEnv(hosts ...*Host) *Env {
 		CoreDNS:       true,
 		Gateway:       true,
 		PodsByNS:      map[string][]cluster.Pod{},
-		snapshotPods:  map[string]snapPod{},
 		dnsPods:       map[string]bool{},
 	}
 	for _, h := range hosts {
@@ -157,8 +150,8 @@ func (c *Cluster) podsFor(namespace string) []cluster.Pod {
 			)
 		}
 		if c.env.Cilium {
-			for i := range c.env.Order {
-				out = append(out, cluster.Pod{Name: fmt.Sprintf("cilium-%05d", i), Namespace: namespace, Phase: "Running", Ready: true,
+			for i, name := range c.env.Order {
+				out = append(out, cluster.Pod{Name: fmt.Sprintf("cilium-%05d", i), Namespace: namespace, NodeName: name, Phase: "Running", Ready: true,
 					Labels: map[string]string{"k8s-app": "cilium"}, Images: []string{"quay.io/cilium/cilium:" + c.env.CiliumVersion}})
 			}
 			out = append(out, cluster.Pod{Name: "cilium-operator-abc", Namespace: namespace, Phase: "Running", Ready: true,
@@ -171,6 +164,18 @@ func (c *Cluster) podsFor(namespace string) []cluster.Pod {
 		if c.env.KubeProxy {
 			out = append(out, cluster.Pod{Name: "kube-proxy-abc", Namespace: namespace, Phase: "Running", Ready: true,
 				Labels: map[string]string{"k8s-app": "kube-proxy"}})
+		}
+		return out
+	case "calico-system":
+		var out []cluster.Pod
+		if c.env.Calico {
+			for _, name := range c.env.Order {
+				out = append(out, cluster.Pod{Name: "calico-node-" + name, Namespace: namespace, NodeName: name,
+					Phase: "Running", Ready: true, Labels: map[string]string{"k8s-app": "calico-node"},
+					Images: []string{"docker.io/calico/node:v3.29.0"}})
+			}
+			out = append(out, cluster.Pod{Name: "calico-kube-controllers-abc", Namespace: namespace,
+				Phase: "Running", Ready: true, Labels: map[string]string{"k8s-app": "calico-kube-controllers"}})
 		}
 		return out
 	case "default":
@@ -190,10 +195,6 @@ func (c *Cluster) Pod(ctx context.Context, namespace, name string) (*cluster.Pod
 			return &p, nil
 		}
 	}
-	if sp, ok := c.env.snapshotPods[name]; ok && namespace == "kube-system" {
-		_ = sp
-		return &cluster.Pod{Name: name, Namespace: namespace, Phase: "Succeeded", Ready: true}, nil
-	}
 	return nil, fmt.Errorf("pod %s/%s not found", namespace, name)
 }
 
@@ -209,12 +210,6 @@ func (c *Cluster) PodImage(ctx context.Context, namespace, pod string) (string, 
 }
 
 func (c *Cluster) PodLogs(ctx context.Context, namespace, pod, container string) (string, error) {
-	if _, ok := c.env.snapshotPods[pod]; ok {
-		if container == "save" {
-			return "Snapshot saved at " + c.env.snapshotPods[pod].path, nil
-		}
-		return `{"hash":123456,"revision":42,"totalKey":10,"totalSize":22}`, nil
-	}
 	if c.env.dnsPods[pod] {
 		return "Server:\t\t10.96.0.10\nAddress:\t10.96.0.10:53\n\nName:\tkubernetes.default.svc.cluster.local\nAddress: 10.96.0.1\n", nil
 	}
@@ -225,6 +220,7 @@ func (c *Cluster) GetJSON(ctx context.Context, resource string, extra ...string)
 	switch {
 	case resource == "pods" && contains(extra, "-A"):
 		return c.allPodsJSON()
+
 	case strings.HasPrefix(resource, "ciliumnodes"):
 		if !c.env.Cilium {
 			return nil, fmt.Errorf("the server could not find the requested resource")
@@ -271,18 +267,30 @@ func (c *Cluster) GetJSON(ctx context.Context, resource string, extra ...string)
 
 func (c *Cluster) allPodsJSON() ([]byte, error) {
 	var items []map[string]any
-	for _, ns := range []string{"kube-system", "default", "monitoring"} {
+	for _, ns := range []string{"kube-system", "calico-system", "default", "monitoring"} {
 		for _, p := range c.podsFor(ns) {
+			nodeName := p.NodeName
+			if nodeName == "" && len(c.env.Order) > 0 {
+				nodeName = c.env.Order[0]
+			}
+			containers := make([]any, 0, len(p.Images))
+			for _, img := range p.Images {
+				containers = append(containers, map[string]any{"image": img})
+			}
 			items = append(items, map[string]any{
 				"metadata": map[string]any{
-					"name": p.Name, "namespace": ns,
+					"name": p.Name, "namespace": ns, "labels": p.Labels,
 					"ownerReferences": []any{map[string]any{"kind": "ReplicaSet"}},
 				},
-				"spec": map[string]any{"nodeName": c.env.Order[0]},
+				"spec": map[string]any{"nodeName": nodeName, "containers": containers},
+				"status": map[string]any{
+					"phase": p.Phase,
+					"containerStatuses": []any{map[string]any{"ready": p.Ready}},
+				},
 			})
 		}
 	}
-	return json.Marshal(map[string]any{"items": items})
+	return json.Marshal(map[string]any{"apiVersion": "v1", "kind": "PodList", "items": items})
 }
 
 func (c *Cluster) Drain(ctx context.Context, node string, opts cluster.DrainOptions) error {
@@ -306,35 +314,10 @@ func (c *Cluster) Uncordon(ctx context.Context, node string) error {
 	return nil
 }
 
-var (
-	podNameRe = regexp.MustCompile(`name:\s*(k8s-upgrade-etcd-snap-[0-9]+)`)
-	nodeRe    = regexp.MustCompile(`nodeName:\s*(\S+)`)
-	pathRe    = regexp.MustCompile(`(/var/backups/k8s-upgrade/[A-Za-z0-9._-]+)`)
-	dnsRe     = regexp.MustCompile(`name:\s*(k8s-upgrade-dns-[0-9]+)`)
-)
+var dnsRe = regexp.MustCompile(`name:\s*(k8s-upgrade-dns-[0-9]+)`)
 
 func (c *Cluster) Apply(ctx context.Context, manifest []byte) error {
-	text := string(manifest)
-	if m := podNameRe.FindStringSubmatch(text); m != nil {
-		name := m[1]
-		node := ""
-		if nm := nodeRe.FindStringSubmatch(text); nm != nil {
-			node = nm[1]
-		}
-		path := ""
-		if pm := pathRe.FindStringSubmatch(text); pm != nil {
-			path = pm[1]
-		}
-		if node == "" || path == "" {
-			return fmt.Errorf("fake: cannot parse snapshot pod manifest (node=%q path=%q name=%q)", node, path, name)
-		}
-		c.env.snapshotPods[name] = snapPod{node: node, path: path}
-		if h, ok := c.env.Hosts[node]; ok {
-			h.Files[path] = string(h.snapshotBytes())
-		}
-		return nil
-	}
-	if m := dnsRe.FindStringSubmatch(text); m != nil {
+	if m := dnsRe.FindStringSubmatch(string(manifest)); m != nil {
 		c.env.dnsPods[m[1]] = true
 		return nil
 	}
@@ -342,18 +325,11 @@ func (c *Cluster) Apply(ctx context.Context, manifest []byte) error {
 }
 
 func (c *Cluster) DeletePod(ctx context.Context, namespace, pod string) error {
-	delete(c.env.snapshotPods, pod)
 	delete(c.env.dnsPods, pod)
 	return nil
 }
 
 func (c *Cluster) WaitPodPhase(ctx context.Context, namespace, pod, phase string, timeout time.Duration) error {
-	if _, ok := c.env.snapshotPods[pod]; ok {
-		if c.env.FailSnapshot {
-			return fmt.Errorf("snapshot container exited with code 1")
-		}
-		return nil
-	}
 	if c.env.dnsPods[pod] {
 		if c.env.FailDNS {
 			return fmt.Errorf("dns probe failed")

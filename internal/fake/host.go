@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"sort"
 	"strings"
 
 	"k8s-upgrade/internal/executor"
@@ -34,6 +35,9 @@ type Host struct {
 
 	RepoVersions map[string]bool // upstream versions available in the target minor repo
 	RepoLine     string
+	// SimulatedChanges are extra apt-get -s transaction lines used to model
+	// dependencies that APT would change beyond the requested package set.
+	SimulatedChanges []string
 
 	KubeadmVersion        string
 	APIServerVersion      string
@@ -43,10 +47,16 @@ type Host struct {
 	NodeReady             bool
 	Unschedulable         bool
 
-	EtcdMember  bool
-	EtcdHealthy bool
+	EtcdMember        bool
+	EtcdHealthy       bool
+	FailEtcdSnapshot  bool
+	EtcdctlVersion    string
+	EtcdutlAvailable  bool
 
 	FailOps map[executor.Op]string
+	// FailActions injects failures for a specific command action, such as
+	// systemctl restart, without breaking read-only status probes.
+	FailActions map[string]string
 
 	// CallLog records every command, useful for ordering assertions.
 	CallLog []executor.Command
@@ -78,6 +88,9 @@ func NewHost(name, address, role, baseVersion string) *Host {
 		ServiceActive:         true,
 		NodeReady:             true,
 		FailOps:               map[executor.Op]string{},
+		FailActions:           map[string]string{},
+		EtcdctlVersion:        "3.5.16",
+		EtcdutlAvailable:      true,
 	}
 }
 
@@ -87,11 +100,12 @@ func (h *Host) IsControlPlane() bool {
 
 func (h *Host) holds() string {
 	var held []string
-	for _, p := range []string{"kubeadm", "kubelet", "kubectl"} {
-		if h.Holds[p] {
+	for p, isHeld := range h.Holds {
+		if isHeld {
 			held = append(held, p)
 		}
 	}
+	sort.Strings(held)
 	return strings.Join(held, "\n")
 }
 

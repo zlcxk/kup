@@ -24,6 +24,7 @@
 | 场景 | 行为 |
 |---|---|
 | 任一预检阻断项失败 | 不进入执行，退出码 3 |
+| 多 Master 集群直连单台 Master 的 API endpoint | 默认阻断；仅设置 `KUBECONFIG_ENDPOINT_POLICY=allow-direct-control-plane` 才降为明确警告，不提供自动故障转移 |
 | etcd 不满足 quorum / 全员健康策略 | 阻断 |
 | etcd 快照失败或校验失败 | 阻断，未修改任何节点 |
 | APT 仓库在审批后发生变化 | 停止，不采用新版本 |
@@ -44,7 +45,9 @@
 - 本机安装 `ssh`。
 - 所有节点允许 root 用密钥登录，且主机密钥已写入 `known_hosts`。
   - 工具始终使用 `StrictHostKeyChecking=yes`，不会自动信任未知主机。
-- kubeconfig 的 server 必须是 VIP / 负载均衡地址，不能直接指向某个 Master IP（否则升级该 Master 时会失去 API 访问）。
+  - 未知主机密钥时会输出 `ssh-keyscan` / `ssh-keygen` 指纹核验命令；必须通过服务器控制台、资产系统等可信渠道独立比对后，才可将已核验的候选 key 加入配置的 `known_hosts`。不能仅凭网络扫描结果建立信任。
+- kubeconfig 的 server 默认应使用稳定 VIP / 负载均衡地址。
+  - 对没有稳定入口的存量多 Master 集群，可显式设置 `KUBECONFIG_ENDPOINT_POLICY=allow-direct-control-plane`；预检会输出降级风险和执行建议，但 kup 不会自动切换 API Server，也不提供 API 高可用。
 - 每个节点已存在 Kubernetes APT keyring（工具不会自动下载 GPG key）。
 - operator 的 kubeconfig 需要能在 `kube-system` 创建/删除 Pod 并 exec（用于 etcd 快照 helper Pod）。
 - 节点需要 `/var/backups/k8s-upgrade` 可写（不存在时 helper Pod 会创建，类型 `DirectoryOrCreate`）。
@@ -107,8 +110,9 @@ k8s-upgrade run --version 1.35.11
 | `run --version X --dry-run` | 等价于预检 + 计划 | 否 |
 | `run --version X` | 按 `EXECUTION_MODE` 执行；preflight 模式下只做计划 | 取决于模式 |
 | `run --version X --execute` | 正式执行 | 是 |
-| `resume --version X` | 对账真实状态后继续 | 是 |
-| `status` | 当前阶段与每个节点的步骤状态 | 否 |
+| `resume --version X` | 对账真实状态后继续；只读观测遇到瞬时错误时自动有界重试 | 是 |
+| `reconcile --version X --node N --step S ...` | 人工核对远程变更结果后解除不确定步骤的恢复阻断 | 仅修改本地状态 |
+| `status` | 当前阶段、步骤证据与人工协调记录 | 否 |
 | `history` | 历史阶段列表 | 否 |
 | `report --version X` | 重新生成 Markdown / JSON 报告 | 否 |
 
@@ -131,7 +135,7 @@ k8s-upgrade run --version 1.35.11
 ## 6. 升级流程（单个 Minor）
 
 ```text
-预检（只读）
+预检（只读；降级 API 入口模式会额外输出执行建议）
   ↓
 计划 + 人工确认
   ↓
@@ -144,11 +148,11 @@ Master-2..n：kubeadm upgrade node
   ↓
 断言所有 kube-apiserver 均为目标版本 + etcd/readyz 健康
   ↓
-逐个 Master：drain → 升级 kubelet/kubectl → 重启 → Ready → 健康门禁 → uncordon
+逐个 Master：drain → 升级 kubelet/kubectl → 重启 → Ready → 健康门禁 → uncordon → 连续健康观察窗口
   ↓
-逐个 Worker：安装 kubeadm → kubeadm upgrade node → drain → 升级 kubelet/kubectl → 重启 → Ready → 健康门禁 → uncordon
+逐个 Worker：安装 kubeadm → kubeadm upgrade node → drain → 升级 kubelet/kubectl → 重启 → Ready → 健康门禁 → uncordon → 更长的连续健康观察窗口
   ↓
-全局验收（API、节点、Cilium、CoreDNS、Gateway、工作负载、可选 DNS 探针）
+全局验收（API、节点、CNI、CoreDNS、Gateway、工作负载、可选 DNS 探针）
   ↓
 报告
 ```
@@ -158,7 +162,10 @@ Master-2..n：kubeadm upgrade node
 - 只有第一个 Control Plane 执行 `kubeadm upgrade apply`。
 - 所有 apiserver 升级完成前不升级 kubelet（符合 Version Skew Policy）。
 - 同一时刻只有一个 Master 处于升级状态；同一时刻只有一个 etcd 成员被操作。
-- Worker 严格串行，上一台通过全部验收后才开始下一台。
+- Worker 严格串行，上一台通过全部验收和连续健康观察窗口后才开始下一台。
+- 每台控制面节点操作后默认要求 2 分钟持续健康；每台 Worker drain/驱逐 Pod 后默认要求 5 分钟持续健康。
+- 稳定窗口每 15 秒复查一次 API Server、etcd、Node Ready、CNI Agent、CoreDNS 和配置的 `HEALTH_NAMESPACES` 工作负载；任一阻断检查回退都会重置稳定窗口。
+- 健康状态无法在 `NODE_RECOVERY_TIMEOUT` 内恢复时，阶段停止，不会继续操作下一台节点。默认恢复上限为 20 分钟。
 - 原本就处于 `SchedulingDisabled` 的节点不会被 uncordon。
 
 ---
@@ -181,7 +188,23 @@ state/<cluster>/
 3. 对每个步骤执行只读 `Verify`：
    - 已满足 → 跳过；
    - 记录成功但现实不符 → 使该步骤及后续失效，重新执行；
-   - 未知（例如节点被外部 cordon）→ 停止，退出码 6。
+   - 未知 → 停止，退出码 6；
+   - 只读查询出现 TLS handshake timeout、连接重置、429/5xx 等瞬时故障 → 指数退避重试（最多 5 次、总计不超过 75 秒）；Forbidden、NotFound、解析错误等确定性错误不重试。
+4. 只读查询允许自动重试；APT、kubeadm、drain、restart、uncordon 等变更命令不自动重放。若变更步骤在 kup 退出时仍为 `Running`，续跑将按不确定结果阻断，而不是猜测操作已经完成。
+
+对于 SSH 断连或进程异常退出导致的变更结果不确定，必须先在节点上确认远程进程已退出、检查实际包/集群状态，再显式记录协调：
+
+```bash
+k8s-upgrade reconcile --version 1.34.13 \\
+  --node cp-1 --step KubeadmInstalled \\
+  --confirm-remote-complete \\
+  --note "确认 apt/dpkg 已退出，目标包版本与 hold 状态已核对"
+k8s-upgrade resume --version 1.34.13
+```
+
+`reconcile` 不会把步骤直接标记成功；它只清除该步骤及后续步骤的旧状态，下一次 `resume` 仍必须先验证真实后置条件。此命令只用于已经完成人工核对的不确定操作，普通失败不能借此绕过。
+
+APT 只临时解除本次安装目标包中当前已 hold 的包；安装结束后按 `K8S_HOLD_MODE` 恢复并验证 hold 策略。非目标包不会被更改。若 SSH 结果不确定，工具不会在远端 apt 可能仍运行时追加 hold 命令。
 
 状态文件采用原子写入（临时文件 + fsync + rename），保留 `.bak`；主文件损坏时自动回退，双损坏则拒绝恢复。
 
@@ -199,10 +222,14 @@ logs/<cluster>/<date>-<target>/
 └── report.json
 ```
 
-- 控制台：人类可读。
-- 文件：JSON lines，按节点分流。
+- 控制台使用本地时分秒 + 日志级别 + 消息 + 关键上下文，不输出 slog 的原始 `time=...` / `level=...` / `msg=...` 键值格式。
+- `step starting/completed/already satisfied` 等事件保持一行展示；健康检查失败原因拆分为独立条目。
+- `kubeadm upgrade plan` 的输出在控制台以缩进多行块展示；`kubeadm upgrade apply/node` 的长输出仅提示行数和对应节点日志文件，避免刷屏。
+- 完整结构化事件仍保存为 JSON Lines：全局事件写入 `run.log`，节点事件和完整命令输出写入 `<node>.log`，控制台摘要不会丢弃排障证据。
 - 每条命令记录 op、argv、退出码、耗时、stdout/stderr 尾部。
+- 只读观测记录重试次数、退避等待与最终恢复/失败结果；变更操作不会自动重试。
 - 自动脱敏 token / password / secret / 私钥块 / kubeconfig 内容。
+- Markdown / JSON 报告包含节点步骤时间线、观测 evidence、错误和人工协调记录。
 
 报告中的检查状态严格区分 `PASS`、`FAIL`、`SKIPPED`、`NOT_CHECKED`、`MANUAL`。未执行的检查永远不会显示为 PASS。
 
@@ -231,18 +258,41 @@ make demo   # 运行模拟升级，写入 examples/demo/
 | `EXPECTED_CURRENT_VERSION` | 版本链的原始起点（只在第一次升级时等于集群版本）；后续阶段的起点由版本链自动推导，与实际 API Server 不一致时阻断 |
 | `UPGRADE_VERSIONS` | 目标链，严格递增、Minor 连续；每次只推进一个 |
 | `SSH_KNOWN_HOSTS` | 严格主机密钥校验的 known_hosts 路径 |
+| `KUBECONFIG_ENDPOINT_POLICY` | `ha-required`（默认）或 `allow-direct-control-plane`；后者仅允许已识别的 Master 直连并打印降级执行建议 |
 | `K8S_APT_KEYRING` | 节点上已存在的 keyring，工具不自动下载 |
 | `KUBEADM_SKIP_PHASES` | Cilium kube-proxy replacement 集群必须包含 `addon/kube-proxy` |
 | `ETCD_REQUIRE_ALL_HEALTHY` | 默认 true；false 时降级为 quorum + leader |
 | `ETCD_SNAPSHOT_METHOD` | `auto` / `helper-pod` / `host-etcdctl` |
 | `K8S_HOLD_MODE` | `enforce`（默认）或 `restore` |
 | `DRAIN_DELETE_EMPTYDIR_DATA` | 默认 false，EmptyDir 数据不会被删除 |
+| `CONTROL_PLANE_COOLDOWN` | 控制面节点升级后的持续健康窗口，默认 2m |
+| `WORKER_COOLDOWN` | Worker 驱逐 Pod 后的持续健康窗口，默认 5m |
+| `NODE_RECOVERY_TIMEOUT` | 等待集群/工作负载恢复的上限，默认 20m |
+| `NODE_RECOVERY_CHECK_INTERVAL` | 恢复检查间隔，默认 15s |
 | `DNS_PROBE_IMAGE` | 未配置时 DNS 检查为 `NOT_CHECKED` |
 | `HEALTH_NAMESPACES` | 升级后检查的监控/日志命名空间 |
 
 Inventory 校验包括：节点名/地址唯一、至少一个 Control Plane、首个必须是 `first-control-plane`、节点名符合 DNS-1123、节点必须真实存在于集群、角色标签一致、允许节点级 SSH/drain 覆盖。
 
 ---
+
+
+### 多 Master 单 API 入口的降级模式
+
+如果当前有多个 control-plane 节点，但 kubeconfig 的 `server` 仍然指向某一台 Master（例如 `https://master01:6443`），默认预检会阻断。只有确认暂时无法配置 VIP / 负载均衡器，并接受单入口故障域后，才在 `.env` 中显式设置：
+
+```bash
+KUBECONFIG_ENDPOINT_POLICY=allow-direct-control-plane
+```
+
+该策略只放宽“kubeconfig 直连已识别 control-plane 节点”这一项。Inventory 与集群控制面身份不一致、endpoint 无法解析、URL 格式错误等情况仍然阻断。预检输出会明确列出：
+
+- kubectl/API 请求仍然依赖同一个 endpoint，不会自动切换到其他 Master；
+- endpoint 对应节点重启 kube-apiserver 时，API 操作可能暂时不可用；
+- 应确保其他 Master 的 SSH / 带外访问可用，并将经过验证的 etcd 快照保存在集群外；
+- 如果 endpoint 在 `NODE_RECOVERY_TIMEOUT` 内无法恢复，kup 会停止；人工恢复访问并确认 TLS SAN / 连通性后再执行 `resume`。
+
+该模式是对存量拓扑的兼容，不代表集群具备 HA。长期建议仍然是增加稳定 API VIP / 负载均衡器，并让 kubeadm `controlPlaneEndpoint` 与 kubeconfig 使用同一个入口。
 
 ## 10. 已知限制（第一版）
 
@@ -269,8 +319,9 @@ go test ./...
 - 版本解析、版本链连续性、单步推进、Version Skew。
 - 配置与 Inventory 校验（重复、角色、版本链、SSH、仓库 URL、跳过阶段白名单）。
 - POSIX 命令转义、SSH 参数（严格主机密钥）、本地超时与退出码。
-- `apt-cache policy` 解析与精确版本选择。
-- 状态原子写、损坏恢复、文件锁冲突。
+- `apt-cache policy` 解析与精确版本选择；held target package 的模拟放行、hold 还原与最终状态验证。
+- 瞬时只读观测重试、Permanent 错误不重试。
+- 状态原子写、损坏恢复、文件锁冲突、不确定步骤人工协调。
 - 基于 FakeExecutor/FakeCluster 的完整编排：
   - 正常升级（3 Master + 2 Worker）；
   - drain 失败不 uncordon；

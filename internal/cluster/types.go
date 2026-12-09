@@ -29,14 +29,17 @@ type NodeCondition struct {
 }
 
 type Pod struct {
-	Name      string
-	Namespace string
-	NodeName  string
-	Phase     string
-	Labels    map[string]string
-	Images    []string
-	Ready     bool
-	Restarts  int
+	Name              string
+	Namespace         string
+	NodeName          string
+	Phase             string
+	Labels            map[string]string
+	Images            []string
+	Ready             bool
+	Restarts          int
+	Deleting          bool
+	DeletionTimestamp string
+	ContainerIssues   []string
 }
 
 type ReadyCheck struct {

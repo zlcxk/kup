@@ -136,6 +136,8 @@ func parseConfig(env map[string]string) (*Config, []string, []error) {
 	}
 	cfg.Cluster.Kubeconfig = ExpandHome(l.str("KUBECONFIG", "~/.kube/config"))
 	cfg.Cluster.KubeContext = l.str("KUBE_CONTEXT", "")
+	cfg.Cluster.KubeconfigEndpointPolicy = KubeconfigEndpointPolicy(
+		l.str("KUBECONFIG_ENDPOINT_POLICY", string(EndpointPolicyHARequired)))
 
 	cfg.SSH.User = l.str("SSH_USER", "root")
 	cfg.SSH.Port = l.int("SSH_PORT", 22)
@@ -174,6 +176,11 @@ func parseConfig(env map[string]string) (*Config, []string, []error) {
 
 	cfg.Worker.Parallelism = l.int("WORKER_PARALLELISM", 1)
 	cfg.Worker.InstallKubectl = l.bool("INSTALL_KUBECTL_ON_WORKERS", true)
+
+	cfg.Cooldown.ControlPlane = l.dur("CONTROL_PLANE_COOLDOWN", 2*time.Minute)
+	cfg.Cooldown.Worker = l.dur("WORKER_COOLDOWN", 5*time.Minute)
+	cfg.Cooldown.RecoveryTimeout = l.dur("NODE_RECOVERY_TIMEOUT", 20*time.Minute)
+	cfg.Cooldown.CheckInterval = l.dur("NODE_RECOVERY_CHECK_INTERVAL", 15*time.Second)
 
 	cfg.Exec.Mode = Mode(l.str("EXECUTION_MODE", "preflight"))
 	cfg.Exec.RequireApproval = l.bool("REQUIRE_STAGE_APPROVAL", true)

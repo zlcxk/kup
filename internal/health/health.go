@@ -40,7 +40,20 @@ type Result struct {
 	Evidence []string
 }
 
-func (r Result) Blocking() bool { return r.Status == FAIL && r.Severity == SeverityBlocking }
+// Blocking treats an unverified required check as unsafe, not as success.
+// Optional checks must use warning/info severity so NOT_CHECKED remains visible
+// without preventing an upgrade.
+func (r Result) Blocking() bool {
+	if r.Severity != SeverityBlocking {
+		return false
+	}
+	switch r.Status {
+	case FAIL, NOT_CHECKED, MANUAL:
+		return true
+	default:
+		return false
+	}
+}
 
 // BlockingFailures returns failures that must stop the upgrade.
 func BlockingFailures(results []Result) []Result {
@@ -106,7 +119,7 @@ func (e *Engine) Preflight(ctx context.Context, facts map[string]Facts) []Result
 	var out []Result
 	out = append(out, e.SystemChecks(facts)...)
 	out = append(out, e.ClusterChecks(ctx)...)
-	out = append(out, e.CiliumChecks(ctx)...)
+	out = append(out, e.CNIChecks(ctx)...)
 	return out
 }
 
@@ -115,11 +128,24 @@ func (e *Engine) Postflight(ctx context.Context) []Result {
 	var out []Result
 	out = append(out, e.ClusterChecks(ctx)...)
 	out = append(out, e.NodeVersionChecks(ctx)...)
-	out = append(out, e.CiliumChecks(ctx)...)
+	out = append(out, e.CNIChecks(ctx)...)
 	out = append(out, e.CoreDNSChecks(ctx)...)
 	out = append(out, e.GatewayChecks(ctx)...)
 	out = append(out, e.WorkloadChecks(ctx)...)
 	out = append(out, e.DNSCheck(ctx))
+	return out
+}
+
+// NodeRecoveryChecks validates the cluster after a single node operation.
+// It intentionally omits all-node target-version checks because the remaining
+// nodes may not have been upgraded yet.
+func (e *Engine) NodeRecoveryChecks(ctx context.Context) []Result {
+	var out []Result
+	out = append(out, e.ClusterChecks(ctx)...)
+	out = append(out, e.CNIChecks(ctx)...)
+	out = append(out, e.CoreDNSChecks(ctx)...)
+	out = append(out, e.GatewayChecks(ctx)...)
+	out = append(out, e.WorkloadRecoveryChecks(ctx)...)
 	return out
 }
 
