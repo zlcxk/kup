@@ -222,8 +222,10 @@ logs/<cluster>/<date>-<target>/
 └── report.json
 ```
 
-- 控制台：人类可读。
-- 文件：JSON lines，按节点分流。
+- 控制台使用本地时分秒 + 日志级别 + 消息 + 关键上下文，不输出 slog 的原始 `time=...` / `level=...` / `msg=...` 键值格式。
+- `step starting/completed/already satisfied` 等事件保持一行展示；健康检查失败原因拆分为独立条目。
+- `kubeadm upgrade plan` 的输出在控制台以缩进多行块展示；`kubeadm upgrade apply/node` 的长输出仅提示行数和对应节点日志文件，避免刷屏。
+- 完整结构化事件仍保存为 JSON Lines：全局事件写入 `run.log`，节点事件和完整命令输出写入 `<node>.log`，控制台摘要不会丢弃排障证据。
 - 每条命令记录 op、argv、退出码、耗时、stdout/stderr 尾部。
 - 只读观测记录重试次数、退避等待与最终恢复/失败结果；变更操作不会自动重试。
 - 自动脱敏 token / password / secret / 私钥块 / kubeconfig 内容。
