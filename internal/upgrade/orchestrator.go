@@ -207,9 +207,12 @@ func (o *Orchestrator) runNode(ctx context.Context, node config.Node, steps []St
 	}
 	log := o.Log
 	if o.NodeLog != nil {
-		log = o.NodeLog(node.Name)
+		// Logger.Node already binds node=<name>; add only the role here to
+		// avoid emitting a duplicate node field in console and JSON logs.
+		log = o.NodeLog(node.Name).With("role", string(node.Role))
+	} else {
+		log = log.With("node", node.Name, "role", string(node.Role))
 	}
-	log = log.With("node", node.Name, "role", string(node.Role))
 	nctx := &NodeContext{
 		Ctx:      ctx,
 		Node:     node,
