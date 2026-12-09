@@ -93,14 +93,38 @@ type SSHHostKeyError struct {
 func (e *SSHHostKeyError) Error() string {
 	file := e.KnownHostsFile
 	if file == "" {
-		file = "(OpenSSH default known_hosts)"
+		file = "~/.ssh/known_hosts"
 	}
+	port := e.Port
+	if port <= 0 {
+		port = 22
+	}
+	fingerprintCmd := sshKeyscanFingerprintCommand(e.Address, port)
+	base := fmt.Sprintf("SSH host key for %s:%d is not trusted in %s", e.Address, port, file)
 	if e.Changed {
-		return fmt.Sprintf("SSH host key mismatch for %s:%d (known_hosts: %s): %s; verify the host identity and fingerprint out of band before changing any trusted key",
-			e.Address, e.Port, file, e.Detail)
+		return fmt.Sprintf("SSH host key mismatch for %s:%d (known_hosts: %s): %s\nFingerprint diagnostic only (does not trust or save the key):\n  %s\nDo not remove or replace the existing known_hosts entry until the new fingerprint is confirmed through a trusted out-of-band source.",
+			e.Address, port, file, e.Detail, fingerprintCmd)
 	}
-	return fmt.Sprintf("SSH host key for %s:%d is not trusted in %s: %s; verify the fingerprint out of band, then add the verified key to that exact file (StrictHostKeyChecking remains enabled)",
-		e.Address, e.Port, file, e.Detail)
+
+	scanArgs := []string{"ssh-keyscan"}
+	if port != 22 {
+		scanArgs = append(scanArgs, "-p", strconv.Itoa(port))
+	}
+	scanArgs = append(scanArgs, "-t", "ed25519", e.Address)
+	captureCmd := "candidate=$(mktemp) && " + JoinPOSIX(scanArgs) + " 2>/dev/null > \"$candidate\" && ssh-keygen -lf \"$candidate\""
+	appendCmd := "cat \"$candidate\" >> " + QuotePOSIX(file) +
+		" && chmod 600 " + QuotePOSIX(file) + " && rm -f -- \"$candidate\""
+	return fmt.Sprintf("%s: %s\nFingerprint diagnostic only (does not trust or save the key):\n  %s\nTo preserve the exact candidate key while checking it, run:\n  %s\nCompare that fingerprint with a trusted console/CMDB source. Only after it matches, add the inspected key to the configured known_hosts file:\n  %s\nStrictHostKeyChecking remains enabled.",
+		base, e.Detail, fingerprintCmd, captureCmd, appendCmd)
+}
+
+func sshKeyscanFingerprintCommand(addr string, port int) string {
+	args := []string{"ssh-keyscan"}
+	if port > 0 && port != 22 {
+		args = append(args, "-p", strconv.Itoa(port))
+	}
+	args = append(args, "-t", "ed25519", addr)
+	return JoinPOSIX(args) + " 2>/dev/null | ssh-keygen -lf -"
 }
 
 func classifyHostKeyError(addr string, cfg SSHConfig, stderr string) error {
