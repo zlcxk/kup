@@ -171,7 +171,11 @@ func (h consoleHandler) Handle(_ context.Context, record slog.Record) error {
 		}
 	}
 	for _, field := range remaining {
-		fmt.Fprintf(&line, " %s=%s", field.key, quoteConsoleValue(sanitizeConsoleText(field.value)))
+		value := sanitizeConsoleText(field.value)
+		if field.key == "error" {
+			value = compactConsoleError(value, node)
+		}
+		fmt.Fprintf(&line, " %s=%s", field.key, quoteConsoleValue(value))
 	}
 	if output != "" && record.Message != "kubeadm upgrade plan" {
 		fmt.Fprintf(&line, " output=%s", quoteConsoleValue(fmt.Sprintf("%d lines captured; see %s", countLines(output), nodeLogName(node))))
@@ -322,6 +326,64 @@ func countLines(value string) int {
 		return 0
 	}
 	return strings.Count(strings.TrimRight(value, "\n"), "\n") + 1
+}
+
+func compactConsoleError(value, node string) string {
+	const maxErrorRunes = 280
+	details := detailsLogName(node)
+
+	// kube-apiserver wraps failed verbose ReadyZ output in an InternalError.
+	// Extract the failed health-check names instead of printing the entire
+	// escaped list of successful checks on the console.
+	if strings.Contains(value, "readyz check failed") {
+		var failed []string
+		seen := make(map[string]struct{})
+		for _, part := range strings.Split(value, `\n`) {
+			start := strings.Index(part, "[-]")
+			if start < 0 {
+				continue
+			}
+			line := part[start+3:]
+			end := strings.Index(line, " failed")
+			if end < 0 {
+				continue
+			}
+			name := strings.TrimSpace(line[:end])
+			if name == "" {
+				continue
+			}
+			if _, ok := seen[name]; ok {
+				continue
+			}
+			seen[name] = struct{}{}
+			failed = append(failed, name)
+		}
+		if len(failed) > 0 {
+			const maxFailedChecks = 4
+			shown := failed
+			if len(shown) > maxFailedChecks {
+				shown = shown[:maxFailedChecks]
+			}
+			summary := "API server ReadyZ failed: " + strings.Join(shown, ", ")
+			if len(failed) > len(shown) {
+				summary += fmt.Sprintf(" (+%d more)", len(failed)-len(shown))
+			}
+			return summary + "; details in " + details
+		}
+	}
+
+	runes := []rune(value)
+	if len(runes) <= maxErrorRunes {
+		return value
+	}
+	return string(runes[:maxErrorRunes]) + fmt.Sprintf("... (truncated; details in %s)", details)
+}
+
+func detailsLogName(node string) string {
+	if strings.TrimSpace(node) == "" {
+		return "run.log"
+	}
+	return nodeLogName(node)
 }
 
 func nodeLogName(node string) string {
