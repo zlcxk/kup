@@ -72,8 +72,20 @@ func (k *Kubectl) run(ctx context.Context, timeout, requestTimeout time.Duration
 }
 
 // runReadOnly retries only explicitly read-only kubectl observations. Mutating
- // commands continue to use run() and are never automatically replayed.
+// commands continue to use run() and are never automatically replayed.
 func (k *Kubectl) runReadOnly(ctx context.Context, timeout, requestTimeout time.Duration, op executor.Op, args ...string) (*executor.Result, error) {
+	return k.runReadOnlyWithClassifier(ctx, timeout, requestTimeout, op, retry.IsTransientObservation, args...)
+}
+
+// runReadOnlyWithClassifier allows a read-only resource observation to add a
+// narrowly-scoped retry condition without weakening the default classifier.
+func (k *Kubectl) runReadOnlyWithClassifier(
+	ctx context.Context,
+	timeout, requestTimeout time.Duration,
+	op executor.Op,
+	retryable func(error) bool,
+	args ...string,
+) (*executor.Result, error) {
 	command := "kubectl " + strings.Join(args, " ")
 	var result *executor.Result
 	outcome, err := retry.Do(
@@ -85,9 +97,9 @@ func (k *Kubectl) runReadOnly(ctx context.Context, timeout, requestTimeout time.
 			result, runErr = k.run(attemptCtx, timeout, requestTimeout, op, args...)
 			return runErr
 		},
-		retry.IsTransientObservation,
+		retryable,
 		func(event retry.Event) {
-			k.log.Warn("transient read-only Kubernetes observation failure; retrying",
+			k.log.Warn("read-only Kubernetes observation failed; retrying",
 				"command", command,
 				"attempt", event.Attempt,
 				"next_attempt", event.Attempt+1,
@@ -173,7 +185,8 @@ func (k *Kubectl) ServerEndpoint(ctx context.Context) (string, error) {
 }
 
 func (k *Kubectl) Nodes(ctx context.Context) ([]Node, error) {
-	res, err := k.runReadOnly(ctx, 60*time.Second, 30*time.Second, executor.OpKubectl, "get", "nodes", "-o", "json")
+	res, err := k.runReadOnlyWithClassifier(ctx, 60*time.Second, 30*time.Second, executor.OpKubectl,
+		retry.IsRetryableNodeObservation, "get", "nodes", "-o", "json")
 	if err != nil {
 		return nil, err
 	}
@@ -181,7 +194,8 @@ func (k *Kubectl) Nodes(ctx context.Context) ([]Node, error) {
 }
 
 func (k *Kubectl) Node(ctx context.Context, name string) (*Node, error) {
-	res, err := k.runReadOnly(ctx, 30*time.Second, 20*time.Second, executor.OpKubectl, "get", "node", name, "-o", "json")
+	res, err := k.runReadOnlyWithClassifier(ctx, 30*time.Second, 20*time.Second, executor.OpKubectl,
+		retry.IsRetryableNodeObservation, "get", "node", name, "-o", "json")
 	if err != nil {
 		return nil, err
 	}
