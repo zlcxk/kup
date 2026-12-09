@@ -284,11 +284,11 @@ func IsTransientObservation(err error) bool {
 
 
 // IsRetryableNodeObservation extends the normal read-only retry classifier for
-// Kubernetes Node reads. During control-plane restarts, an API server may
-// briefly return a stale RBAC Forbidden decision while its authorization
-// informers converge. Only the explicit get/list nodes denial is retried;
-// persistent authorization failures still exhaust the bounded retry budget
-// and are returned to the caller. Mutating requests must never use this
+// Kubernetes Node reads. During control-plane transitions, a Node read may
+// briefly receive a Forbidden response even when the configured identity is
+// otherwise authorized. Only the explicit get/list nodes RBAC denial is
+// retried; persistent authorization failures still exhaust the bounded retry
+// budget and are returned to the caller. Mutating requests must never use this
 // classifier.
 func IsRetryableNodeObservation(err error) bool {
 	if IsTransientObservation(err) {
