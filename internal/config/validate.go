@@ -47,6 +47,13 @@ func validateRuntime(rt *Runtime, env map[string]string) []error {
 		}
 	}
 
+	switch cfg.Cluster.KubeconfigEndpointPolicy {
+	case EndpointPolicyHARequired, EndpointPolicyAllowDirectControlPlane:
+	default:
+		add("KUBECONFIG_ENDPOINT_POLICY must be %q or %q (got %q)",
+			EndpointPolicyHARequired, EndpointPolicyAllowDirectControlPlane, cfg.Cluster.KubeconfigEndpointPolicy)
+	}
+
 	// --- inventory ----------------------------------------------------------
 	if inv == nil {
 		add("inventory is not loaded")
