@@ -24,6 +24,7 @@
 | 场景 | 行为 |
 |---|---|
 | 任一预检阻断项失败 | 不进入执行，退出码 3 |
+| 多 Master 集群直连单台 Master 的 API endpoint | 默认阻断；仅设置 `KUBECONFIG_ENDPOINT_POLICY=allow-direct-control-plane` 才降为明确警告，不提供自动故障转移 |
 | etcd 不满足 quorum / 全员健康策略 | 阻断 |
 | etcd 快照失败或校验失败 | 阻断，未修改任何节点 |
 | APT 仓库在审批后发生变化 | 停止，不采用新版本 |
@@ -44,7 +45,9 @@
 - 本机安装 `ssh`。
 - 所有节点允许 root 用密钥登录，且主机密钥已写入 `known_hosts`。
   - 工具始终使用 `StrictHostKeyChecking=yes`，不会自动信任未知主机。
-- kubeconfig 的 server 必须是 VIP / 负载均衡地址，不能直接指向某个 Master IP（否则升级该 Master 时会失去 API 访问）。
+  - 未知主机密钥时会输出 `ssh-keyscan` / `ssh-keygen` 指纹核验命令；必须通过服务器控制台、资产系统等可信渠道独立比对后，才可将已核验的候选 key 加入配置的 `known_hosts`。不能仅凭网络扫描结果建立信任。
+- kubeconfig 的 server 默认应使用稳定 VIP / 负载均衡地址。
+  - 对没有稳定入口的存量多 Master 集群，可显式设置 `KUBECONFIG_ENDPOINT_POLICY=allow-direct-control-plane`；预检会输出降级风险和执行建议，但 kup 不会自动切换 API Server，也不提供 API 高可用。
 - 每个节点已存在 Kubernetes APT keyring（工具不会自动下载 GPG key）。
 - operator 的 kubeconfig 需要能在 `kube-system` 创建/删除 Pod 并 exec（用于 etcd 快照 helper Pod）。
 - 节点需要 `/var/backups/k8s-upgrade` 可写（不存在时 helper Pod 会创建，类型 `DirectoryOrCreate`）。
@@ -132,7 +135,7 @@ k8s-upgrade run --version 1.35.11
 ## 6. 升级流程（单个 Minor）
 
 ```text
-预检（只读）
+预检（只读；降级 API 入口模式会额外输出执行建议）
   ↓
 计划 + 人工确认
   ↓
@@ -253,6 +256,7 @@ make demo   # 运行模拟升级，写入 examples/demo/
 | `EXPECTED_CURRENT_VERSION` | 版本链的原始起点（只在第一次升级时等于集群版本）；后续阶段的起点由版本链自动推导，与实际 API Server 不一致时阻断 |
 | `UPGRADE_VERSIONS` | 目标链，严格递增、Minor 连续；每次只推进一个 |
 | `SSH_KNOWN_HOSTS` | 严格主机密钥校验的 known_hosts 路径 |
+| `KUBECONFIG_ENDPOINT_POLICY` | `ha-required`（默认）或 `allow-direct-control-plane`；后者仅允许已识别的 Master 直连并打印降级执行建议 |
 | `K8S_APT_KEYRING` | 节点上已存在的 keyring，工具不自动下载 |
 | `KUBEADM_SKIP_PHASES` | Cilium kube-proxy replacement 集群必须包含 `addon/kube-proxy` |
 | `ETCD_REQUIRE_ALL_HEALTHY` | 默认 true；false 时降级为 quorum + leader |
@@ -269,6 +273,24 @@ make demo   # 运行模拟升级，写入 examples/demo/
 Inventory 校验包括：节点名/地址唯一、至少一个 Control Plane、首个必须是 `first-control-plane`、节点名符合 DNS-1123、节点必须真实存在于集群、角色标签一致、允许节点级 SSH/drain 覆盖。
 
 ---
+
+
+### 多 Master 单 API 入口的降级模式
+
+如果当前有多个 control-plane 节点，但 kubeconfig 的 `server` 仍然指向某一台 Master（例如 `https://master01:6443`），默认预检会阻断。只有确认暂时无法配置 VIP / 负载均衡器，并接受单入口故障域后，才在 `.env` 中显式设置：
+
+```bash
+KUBECONFIG_ENDPOINT_POLICY=allow-direct-control-plane
+```
+
+该策略只放宽“kubeconfig 直连已识别 control-plane 节点”这一项。Inventory 与集群控制面身份不一致、endpoint 无法解析、URL 格式错误等情况仍然阻断。预检输出会明确列出：
+
+- kubectl/API 请求仍然依赖同一个 endpoint，不会自动切换到其他 Master；
+- endpoint 对应节点重启 kube-apiserver 时，API 操作可能暂时不可用；
+- 应确保其他 Master 的 SSH / 带外访问可用，并将经过验证的 etcd 快照保存在集群外；
+- 如果 endpoint 在 `NODE_RECOVERY_TIMEOUT` 内无法恢复，kup 会停止；人工恢复访问并确认 TLS SAN / 连通性后再执行 `resume`。
+
+该模式是对存量拓扑的兼容，不代表集群具备 HA。长期建议仍然是增加稳定 API VIP / 负载均衡器，并让 kubeadm `controlPlaneEndpoint` 与 kubeconfig 使用同一个入口。
 
 ## 10. 已知限制（第一版）
 
