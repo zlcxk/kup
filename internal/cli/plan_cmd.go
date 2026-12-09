@@ -55,6 +55,7 @@ func (a *App) planCmd() *cobra.Command {
 			}
 			printChecks(obs.Checks)
 			summarizeChecks(obs.Checks)
+			printExecutionRecommendations(obs.ExecutionRecommendations)
 			if err := checkBlocking(obs.Checks); err != nil {
 				return err
 			}
