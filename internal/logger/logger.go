@@ -11,8 +11,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 	"strconv"
+	"strings"
+	"sync"
 	"time"
 	"unicode"
 )
@@ -109,14 +110,13 @@ func sanitizeName(name string) string {
 type consoleHandler struct {
 	w       io.Writer
 	level   slog.Level
-	logDir  string
 	mu      *sync.Mutex
 	attrs   []slog.Attr
 	groups  []string
 }
 
-func newConsoleHandler(w io.Writer, level slog.Level, logDir string) slog.Handler {
-	return consoleHandler{w: w, level: level, logDir: logDir, mu: &sync.Mutex{}}
+func newConsoleHandler(w io.Writer, level slog.Level, _ string) slog.Handler {
+	return consoleHandler{w: w, level: level, mu: &sync.Mutex{}}
 }
 
 func (h consoleHandler) Enabled(_ context.Context, level slog.Level) bool {
