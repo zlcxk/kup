@@ -294,7 +294,7 @@ func consoleLevel(level slog.Level) string {
 
 func quoteConsoleValue(value string) string {
 	if value == "" {
-		return \`""\`
+		return "\"\""
 	}
 	if strings.ContainsAny(value, " \t\r\n\"") {
 		return strconv.Quote(value)
