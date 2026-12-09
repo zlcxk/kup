@@ -308,6 +308,29 @@ func TestNodeRetriesTransientReadOnlyObservation(t *testing.T) {
 	}
 }
 
+
+func TestNodeRetriesForbiddenRBACObservationThenSucceeds(t *testing.T) {
+	ex := &scriptedKubectlExecutor{
+		fail: errors.New("forbidden"),
+		stderr: `Error from server (Forbidden): nodes "master01" is forbidden: User "kubernetes-admin" cannot get resource "nodes" in API group "" at the cluster scope`,
+		stdout: `{"apiVersion":"v1","kind":"Node","metadata":{"name":"master01"},"status":{"conditions":[{"type":"Ready","status":"True"}],"nodeInfo":{"kubeletVersion":"v1.33.13"}}}`,
+	}
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	k := NewKubectl(ex, "/tmp/kubeconfig", "", log)
+	k.retryPolicy = retry.Policy{MaxAttempts: 3, InitialDelay: time.Millisecond, MaxDelay: time.Millisecond}
+
+	node, err := k.Node(context.Background(), "master01")
+	if err != nil {
+		t.Fatalf("Node: %v", err)
+	}
+	if ex.calls != 2 {
+		t.Fatalf("kubectl calls=%d, want 2", ex.calls)
+	}
+	if node.Name != "master01" || node.KubeletVersion != "v1.33.13" || !node.Ready {
+		t.Fatalf("unexpected node: %+v", node)
+	}
+}
+
 func TestNodeDoesNotRetryPermanentObservationError(t *testing.T) {
 	ex := &scriptedKubectlExecutor{
 		fail:   errors.New("permanent"),
