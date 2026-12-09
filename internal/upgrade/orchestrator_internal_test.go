@@ -14,6 +14,43 @@ import (
 	"k8s-upgrade/internal/version"
 )
 
+
+func TestNodeExecutionLoggerBindsNodeExactlyOnce(t *testing.T) {
+	node := config.Node{Name: "master01", Role: config.RoleFirstControlPlane}
+
+	t.Run("per-node logger already binds node", func(t *testing.T) {
+		var output strings.Builder
+		handler := slog.NewTextHandler(&output, nil)
+		global := slog.New(handler)
+		nodeLog := func(name string) *slog.Logger {
+			return slog.New(handler).With("node", name)
+		}
+
+		nodeExecutionLogger(global, node, nodeLog).Info("step completed")
+		got := output.String()
+		if count := strings.Count(got, "node=master01"); count != 1 {
+			t.Fatalf("node field count=%d, want 1; output=%s", count, got)
+		}
+		if !strings.Contains(got, "role=first-control-plane") {
+			t.Fatalf("role context missing: %s", got)
+		}
+	})
+
+	t.Run("global logger needs node context", func(t *testing.T) {
+		var output strings.Builder
+		global := slog.New(slog.NewTextHandler(&output, nil))
+
+		nodeExecutionLogger(global, node, nil).Info("step completed")
+		got := output.String()
+		if count := strings.Count(got, "node=master01"); count != 1 {
+			t.Fatalf("node field count=%d, want 1; output=%s", count, got)
+		}
+		if !strings.Contains(got, "role=first-control-plane") {
+			t.Fatalf("role context missing: %s", got)
+		}
+	})
+}
+
 func TestGateForNodeBlocksUnhealthyTargetMemberWhenAllHealthyDisabled(t *testing.T) {
 	hosts := []*fake.Host{
 		fake.NewHost("cp-1", "10.0.0.11", "first-control-plane", "1.33.13"),
