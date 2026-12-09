@@ -127,6 +127,45 @@ func TestConsoleHandlerExpandsHealthFailuresIntoBullets(t *testing.T) {
 	}
 }
 
+
+func TestConsoleHandlerSummarizesReadyZFailure(t *testing.T) {
+	var output bytes.Buffer
+	handler := newConsoleHandler(&output, slog.LevelWarn, nil)
+	err := `kubectl get --raw /readyz?verbose failed: Error from server (InternalError): an error on the server ("[+]ping ok\n[-]poststarthook/apiservice-discovery-controller failed: reason withheld\n[+]etcd ok\nreadyz check failed") has prevented the request from succeeding`
+	record := slog.NewRecord(time.Now(), slog.LevelWarn, "read-only Kubernetes observation failed; retrying", 0)
+	record.AddAttrs(slog.String("command", "kubectl get --raw /readyz?verbose"), slog.String("error", err))
+	if handleErr := handler.Handle(context.Background(), record); handleErr != nil {
+		t.Fatalf("Handle: %v", handleErr)
+	}
+	got := output.String()
+	for _, want := range []string{
+		"API server ReadyZ failed: poststarthook/apiservice-discovery-controller",
+		"details in run.log",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("console output missing %q:\n%s", want, got)
+		}
+	}
+	if strings.Contains(got, "ping ok") || strings.Contains(got, "etcd ok") || len(got) > 500 {
+		t.Fatalf("ReadyZ console error was not compacted:\n%s", got)
+	}
+}
+
+func TestConsoleHandlerTruncatesLongGenericError(t *testing.T) {
+	var output bytes.Buffer
+	handler := newConsoleHandler(&output, slog.LevelWarn, nil)
+	longError := strings.Repeat("verbose API error ", 80)
+	record := slog.NewRecord(time.Now(), slog.LevelWarn, "observation failed", 0)
+	record.AddAttrs(slog.String("error", longError))
+	if err := handler.Handle(context.Background(), record); err != nil {
+		t.Fatalf("Handle: %v", err)
+	}
+	got := output.String()
+	if len(got) > 450 || !strings.Contains(got, "truncated; details in run.log") {
+		t.Fatalf("expected bounded console error with log reference:\n%s", got)
+	}
+}
+
 func TestNodeLogRetainsFullStructuredCommandOutput(t *testing.T) {
 	dir := t.TempDir()
 	var console bytes.Buffer
