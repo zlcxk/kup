@@ -100,6 +100,7 @@ func (a *App) doRun(target string, dryRun, execute bool) error {
 	}
 	printChecks(obs.Checks)
 	summarizeChecks(obs.Checks)
+	printExecutionRecommendations(obs.ExecutionRecommendations)
 	if err := checkBlocking(obs.Checks); err != nil {
 		return err
 	}
@@ -227,6 +228,7 @@ func (a *App) resumeCmd() *cobra.Command {
 			}
 			printChecks(obs.Checks)
 			summarizeChecks(obs.Checks)
+			printExecutionRecommendations(obs.ExecutionRecommendations)
 			if err := checkBlocking(obs.Checks); err != nil {
 				return err
 			}
