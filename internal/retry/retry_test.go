@@ -89,6 +89,53 @@ func TestTransientClassifier(t *testing.T) {
 	}
 }
 
+
+func TestRetryableNodeObservationClassifier(t *testing.T) {
+	cases := []struct {
+		name    string
+		message string
+		want    bool
+	}{
+		{
+			name:    "get node RBAC denial",
+			message: `kubectl get node master01 failed: Error from server (Forbidden): nodes "master01" is forbidden: User "kubernetes-admin" cannot get resource "nodes" in API group "" at the cluster scope`,
+			want:    true,
+		},
+		{
+			name:    "list nodes RBAC denial",
+			message: `kubectl get nodes failed: Error from server (Forbidden): User "kubernetes-admin" cannot list resource "nodes" in API group "" at the cluster scope`,
+			want:    true,
+		},
+		{
+			name:    "other resource Forbidden",
+			message: `Error from server (Forbidden): User "kubernetes-admin" cannot get resource "pods" in API group "" in the namespace "default"`,
+			want:    false,
+		},
+		{
+			name:    "generic Forbidden without node RBAC detail",
+			message: `Error from server (Forbidden): nodes is forbidden`,
+			want:    false,
+		},
+		{
+			name:    "unauthorized is not retried",
+			message: `Error from server (Unauthorized): invalid bearer token`,
+			want:    false,
+		},
+		{
+			name:    "network timeout remains retryable",
+			message: `kubectl get node failed: TLS handshake timeout`,
+			want:    true,
+		},
+	}
+	for _, tt := range cases {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := IsRetryableNodeObservation(errors.New(tt.message)); got != tt.want {
+				t.Fatalf("IsRetryableNodeObservation() = %t, want %t", got, tt.want)
+			}
+		})
+	}
+}
+
 func TestPolicyForTimeoutPreservesSingleCommandTimeoutAndBackoff(t *testing.T) {
 	base := Policy{
 		MaxAttempts: 5, InitialDelay: time.Second, MaxDelay: 8 * time.Second,
