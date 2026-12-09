@@ -152,7 +152,7 @@ func (h consoleHandler) Handle(_ context.Context, record slog.Record) error {
 
 	var line strings.Builder
 	if !record.Time.IsZero() {
-		line.WriteString(record.Time.Local().Format("15:04:05"))
+		line.WriteString(record.Time.Format("15:04:05"))
 		line.WriteByte(' ')
 	}
 	fmt.Fprintf(&line, "%-5s %s", consoleLevel(record.Level), sanitizeConsoleText(record.Message))
