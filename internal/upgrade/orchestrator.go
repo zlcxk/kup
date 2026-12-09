@@ -205,14 +205,7 @@ func (o *Orchestrator) runNode(ctx context.Context, node config.Node, steps []St
 		o.Log.Info("node already completed; skipping", "node", node.Name)
 		return nil
 	}
-	log := o.Log
-	if o.NodeLog != nil {
-		// Logger.Node already binds node=<name>; add only the role here to
-		// avoid emitting a duplicate node field in console and JSON logs.
-		log = o.NodeLog(node.Name).With("role", string(node.Role))
-	} else {
-		log = log.With("node", node.Name, "role", string(node.Role))
-	}
+	log := nodeExecutionLogger(o.Log, node, o.NodeLog)
 	nctx := &NodeContext{
 		Ctx:      ctx,
 		Node:     node,
@@ -323,6 +316,17 @@ func (o *Orchestrator) runNode(ctx context.Context, node config.Node, steps []St
 		log.Info("step completed", "step", step.ID, "duration", time.Since(start).Round(time.Millisecond))
 	}
 	return nil
+}
+
+func nodeExecutionLogger(base *slog.Logger, node config.Node, nodeLog func(string) *slog.Logger) *slog.Logger {
+	if base == nil {
+		base = slog.Default()
+	}
+	if nodeLog != nil {
+		// Logger.Node already binds node=<name>; add only the role here.
+		return nodeLog(node.Name).With("role", string(node.Role))
+	}
+	return base.With("node", node.Name, "role", string(node.Role))
 }
 
 func (o *Orchestrator) repoFor(ex executor.Executor, node config.Node) *repository.Manager {
